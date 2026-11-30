@@ -111,6 +111,10 @@ server <- function(input, output, session) {
         return()
       }
 
+      # A dated program scheduled to start today (or earlier) becomes active
+      # now, once. Only matches programs with a due date; no-op otherwise.
+      activate_scheduled_program(rv$user_id, rv$token)
+
       # Load active program
       program    <- sb_select("programs",
                               sprintf("?user_id=eq.%s&is_active=eq.true&order=created_at.desc&limit=1",
@@ -442,9 +446,14 @@ server <- function(input, output, session) {
                                                      div(style = "font-size:10px; color:#555; text-transform:uppercase;
                          letter-spacing:0.06em;", "Block"),
                                                      div(style = "font-size:13px; color:#5DCAA5; font-weight:600;",
-                                                         if (!is.null(rv$program))
-                                                           paste0(rv$program$block_number, " of 3")
-                                                         else "—")
+                                                         if (is.null(rv$program)) "—"
+                                                         else if (is_dated_program(rv$program)) {
+                                                           cw <- program_current_week(rv$program, rv$workouts)
+                                                           if (dated_is_light_week(cw, rv$program)) "Light phase"
+                                                           else paste0(dated_block_letter(cw, rv$program),
+                                                                       " of ", dated_n_blocks(rv$program))
+                                                         }
+                                                         else paste0(rv$program$block_number, " of 3"))
                                                  )
                                              ),
                                              # Streak badge (shown when streak > 0)
@@ -456,7 +465,8 @@ server <- function(input, output, session) {
                                            if (!is.null(rv$preview_workout_id) && !is.null(rv$preview_workout)) {
                                              workout_preview_ui(
                                                workout   = rv$preview_workout,
-                                               exercises = rv$preview_exercises
+                                               exercises = rv$preview_exercises,
+                                               program   = rv$program
                                              )
                                            } else {
                                              div(style = "text-align:center; padding:40px; color:#555;",
@@ -473,7 +483,8 @@ server <- function(input, output, session) {
                                                  last_perf_map = rv$last_perf_map,
                                                  set_logs_rv   = rv$set_logs,
                                                  timer_active  = FALSE,
-                                                 history_map   = rv$exercise_history
+                                                 history_map   = rv$exercise_history,
+                                                 program       = rv$program
                                                ),
                                                if (!is.null(rv$swap_we_id))
                                                  swap_modal_ui(rv$swap_we_id, rv$swap_ex_id, rv$swap_suggestions)

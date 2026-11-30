@@ -66,6 +66,50 @@ check("swap patch: carry -> lift resets to reps",
                                           default_rep_range_low = 8L,
                                           default_rep_range_high = 12L), "carry")$set_type, "working"))
 
+cat("\n── Dated programs (due_date set) ──\n")
+dp <- list(id = "d", due_date = "2027-06-02", total_weeks = 26L, start_date = "2026-12-07",
+           block_number = 1L)
+np <- list(id = "n", total_weeks = 12L, start_date = "2026-12-07")
+check("gate: due_date -> dated, none -> not", is_dated_program(dp) && !is_dated_program(np) &&
+        !is_dated_program(list(id = "x", due_date = NA)) && !is_dated_program(NULL))
+check("week 1 is 14w, week 13 is 26w, week 25 is 38w",
+      identical(c(dated_week_tag(dp, 1), dated_week_tag(dp, 13), dated_week_tag(dp, 25)),
+                c("14w", "26w", "38w")))
+check("undated program has no week tag", is.na(dated_week_tag(np, 1)))
+check("baby size labels", grepl("guinea pig", dated_size_line(dp, 13)) &&
+        grepl("deck of cards", dated_size_line(dp, 1)))
+check("block letters A..F then LIGHT PHASE",
+      identical(vapply(c(1, 5, 13, 24, 25, 26), \(w) dated_block_letter(w, dp), ""),
+                c("A", "B", "D", "F", "LIGHT PHASE", "LIGHT PHASE")) && dated_n_blocks(dp) == "F")
+check("dated block_bounds: wk 14 -> 13..16, wk 24 -> 21..24, wk 25 -> 25..26",
+      identical(block_bounds(14, dp), c(13L, 16L)) && identical(block_bounds(24, dp), c(21L, 24L)) &&
+        identical(block_bounds(25, dp), c(25L, 26L)))
+check("undated block_bounds unchanged (14 clamps to 9..12)",
+      identical(block_bounds(14), c(9L, 12L)) && identical(block_bounds(14, np), c(9L, 12L)))
+check("deload banner weeks 4..24 only, not 25-26",
+      identical(which(is_deload_week(1:26)), c(4L, 8L, 12L, 16L, 20L, 24L)))
+check("dated programs are never regenerated", is_custom_program(dp) && !is_custom_program(np))
+
+cat("\n── C3 SAFETY: dated suggestions follow the slot's RPE, never block RIR ──\n")
+last <- data.frame(weight_lbs = 100, reps_completed = 10, rpe_actual = 6.5)
+e1   <- estimate_1rm(100, 10 + 3.5)                      # RPE 6.5 logged = 3.5 in reserve
+exp65 <- round(e1 / (1 + (10 + 3.5) / 30) / 2.5) * 2.5   # 10 reps @ 3.5 RIR
+s_all <- vapply(1:26, \(w) suggest_weight(last, 10, w, "working", rpe_target = 6.5, dated = TRUE),
+                numeric(1))
+check("rpe_target 6.5 -> same ~3.5-RIR load in EVERY week (1-26)", all(s_all == exp65))
+exp55 <- round(e1 / (1 + (10 + 4.5) / 30) / 2.5) * 2.5
+check("deload slot (rpe_target 5.5) -> ~4.5 RIR, no extra 40% cut",
+      suggest_weight(last, 10, 4, "working", rpe_target = 5.5, dated = TRUE) == exp55)
+blockC <- suggest_weight(last, 10, 9)                    # what a 12-week program gets
+check("dated week 9 is lighter than the 12-week Block C suggestion",
+      s_all[9] < blockC)
+check("dated: no rpe_target -> no suggestion (never guesses)",
+      is.na(suggest_weight(last, 10, 5, "working", rpe_target = NA, dated = TRUE)))
+check("dated: carries / holds still get no suggestion",
+      is.na(suggest_weight(last, 30, 5, "timed", rpe_target = 6, dated = TRUE)))
+check("undated path unchanged by the new arguments",
+      identical(suggest_weight(last, 10, 9), suggest_weight(last, 10, 9, rpe_target = 6.5)))
+
 if ("--live" %in% commandArgs(TRUE)) {
   cat("\n── LIVE (read-only): generator dry run ──\n")
   lib <- get_exercise_library(force = TRUE)

@@ -63,6 +63,10 @@ workout_summary_ui <- function(summary_data, program = NULL) {
   day_n    <- tryCatch(as.integer(wo_row$session_number), error = \(e) NA)
   sess_lbl <- tryCatch(as.character(wo_row$session_label), error = \(e) "")
   block_ch <- if (!is.na(week_n)) c("A","B","C")[ceiling(week_n / 4)] else "?"
+  block_txt <- paste0("Block ", block_ch)
+  if (isTRUE(is_dated_program(program)) && !is.na(week_n))
+    block_txt <- if (dated_is_light_week(week_n, program)) "Light phase"
+                 else paste0("Block ", dated_block_letter(week_n, program))
 
   prog_name <- tryCatch(as.character(program$name %||% ""), error = \(e) "")
 
@@ -172,7 +176,7 @@ workout_summary_ui <- function(summary_data, program = NULL) {
               paste0(
                 if (!is.na(week_n)) paste0("Week ", week_n, "  ·  ") else "",
                 if (!is.na(day_n))  paste0("Day ", day_n, "  ·  ") else "",
-                "Block ", block_ch
+                block_txt
               ))
         ),
         div(style = paste0("font-size:10px; color:#1D9E75; background:#061a12;",

@@ -125,7 +125,15 @@ is_done_value <- function(x) {
 
 # Week-in-program helpers. Blocks are weeks 1-4 / 5-8 / 9-12; week 4 of each
 # block is the deload.
-block_bounds  <- function(week) {
+block_bounds  <- function(week, program = NULL) {
+  if (isTRUE(is_dated_program(program))) {
+    # Dated programs: 4-week blocks, then the final 2 weeks are one light block.
+    tw <- .prog_weeks(program)
+    w  <- max(1L, min(tw, as.integer(week)))
+    if (w >= tw - 1L) return(c(tw - 1L, tw))
+    first <- ((w - 1L) %/% 4L) * 4L + 1L
+    return(c(first, min(first + 3L, tw - 2L)))
+  }
   w <- max(1L, min(12L, as.integer(week)))
   first <- ((w - 1L) %/% 4L) * 4L + 1L
   c(first, first + 3L)
@@ -158,6 +166,96 @@ program_current_week <- function(program, workouts, current_date = Sys.Date()) {
   max(1L, min(n_weeks, as.integer(wk)))
 }
 
+# ── DATED PROGRAMS (programs.due_date set) ───────────────────
+# A program with a due date runs a longer, effort-capped plan: 4-week blocks
+# A, B, C, ... then a final 2-week light phase. EVERY behaviour difference for
+# these programs is gated on is_dated_program(); a program without a due date
+# (i.e. every generated or imported 12-week program) takes the unchanged path.
+is_dated_program <- function(program) {
+  if (is.null(program)) return(FALSE)
+  dd <- tryCatch(program$due_date, error = \(e) NULL)
+  !is.null(dd) && length(dd) > 0 && !is.na(dd[1]) && nchar(as.character(dd[1])) >= 8
+}
+is_pregnancy_program <- is_dated_program   # name used in the design notes
+
+.prog_weeks <- function(program) as.integer(program$total_weeks %||% 12L)
+
+dated_is_light_week <- function(week, program) {
+  w <- suppressWarnings(as.integer(week))
+  isTRUE(is_dated_program(program)) && !is.na(w) && w >= .prog_weeks(program) - 1L
+}
+
+# Block letter for a dated program's week: "A".."F", or "LIGHT PHASE".
+dated_block_letter <- function(week, program) {
+  w <- max(1L, suppressWarnings(as.integer(week)))
+  if (dated_is_light_week(w, program)) return("LIGHT PHASE")
+  LETTERS[ceiling(w / 4)]
+}
+dated_n_blocks <- function(program) LETTERS[ceiling((.prog_weeks(program) - 2L) / 4)]
+
+# Monday-style start of a program week (schedule is informational).
+program_week_start <- function(program, week)
+  as.Date(program$start_date) + 7L * (as.integer(week) - 1L)
+
+# Whole weeks along at a date, counting back 280 days from the due date.
+dated_weeks_along <- function(date, due_date)
+  as.integer(floor((280 - as.numeric(as.Date(due_date) - as.Date(date))) / 7))
+
+.DATED_SIZE <- c(
+  `14` = "a deck of cards (~3 oz)",        `15` = "a stick of butter (~4 oz)",
+  `16` = "a baseball (~5 oz)",             `17` = "a hockey puck (~6 oz)",
+  `18` = "a brick of cream cheese (~8 oz)", `19` = "a can of soup (~10 oz)",
+  `20` = "a can of soda (~12 oz)",         `21` = "a big mug of coffee (~14 oz)",
+  `22` = "a jar of peanut butter (~1 lb)", `23` = "a loaf of sandwich bread (~1.25 lb)",
+  `24` = "a dozen eggs (~1.5 lb)",         `25` = "a rolling pin (~1.75 lb)",
+  `26` = "a guinea pig (~2 lb)",           `27` = "a liter bottle of water (~2.3 lb)",
+  `28` = "a 13-inch laptop (~2.7 lb)",     `29` = "a rotisserie chicken (~3 lb)",
+  `30` = "a head of cabbage (~3.4 lb)",    `31` = "a 4-lb bag of sugar",
+  `32` = "a 2-liter bottle of soda (~4.3 lb)", `33` = "a bag of flour (~5 lb)",
+  `34` = "a 5-lb dumbbell",                `35` = "a pair of 3-lb dumbbells (~6 lb)",
+  `36` = "a lightweight bowling ball (~6 lb)", `37` = "a big cast-iron skillet (~7 lb)",
+  `38` = "a small house cat (~7 lb)",      `39` = "a 4-kg kettlebell (~9 lb)",
+  `40` = "a gallon of milk (~8.6 lb)")
+dated_size_label <- function(weeks_along) {
+  s <- .DATED_SIZE[as.character(weeks_along)]
+  if (length(s) == 0 || is.na(s)) NA_character_ else unname(s)
+}
+
+# "26w" for a program week (from the scheduled week start), or NA.
+dated_week_tag <- function(program, week) {
+  if (!is_dated_program(program)) return(NA_character_)
+  paste0(dated_weeks_along(program_week_start(program, week), program$due_date), "w")
+}
+dated_size_line <- function(program, week) {
+  if (!is_dated_program(program)) return(NA_character_)
+  ga <- dated_weeks_along(program_week_start(program, week), program$due_date)
+  sz <- dated_size_label(ga)
+  if (is.na(sz)) NA_character_ else paste0("Baby is about the size of ", sz)
+}
+
+# One-time scheduled start: a dated program imported with activate_on set
+# becomes the active program the first time the app loads on/after that date
+# (local time), then activate_on is cleared so a later manual re-activation of
+# another program never flips back. Programs without a due date are ignored.
+activate_scheduled_program <- function(user_id, token,
+                                       today = as.Date(Sys.time(), tz = APP_TZ)) {
+  due <- tryCatch(sb_select("programs", sprintf(
+           "?user_id=eq.%s&due_date=not.is.null&activate_on=lte.%s&select=id&order=activate_on.desc&limit=1",
+           user_id, format(today)), token = token), error = \(e) NULL)
+  if (safe_nrow(due) == 0) return(invisible(FALSE))
+  pid <- as.character(due$id[1])
+  if (!.is_uuid(pid)) return(invisible(FALSE))
+  r <- tryCatch(sb_update("programs", sprintf("?id=eq.%s&user_id=eq.%s", pid, user_id),
+                          list(is_active = TRUE, activate_on = NULL), token = token),
+                error = \(e) NULL)
+  if (!sb_ok(r)) return(invisible(FALSE))
+  tryCatch(sb_update("programs",
+                     sprintf("?user_id=eq.%s&is_active=eq.true&id=neq.%s", user_id, pid),
+                     list(is_active = FALSE), token = token),
+           error = \(e) NULL)
+  invisible(TRUE)
+}
+
 # Imported / hand-built programs must never be regenerated (that would replace
 # the athlete's own exercises). Uses programs.is_custom when the column exists,
 # plus a hard-coded list for programs imported before the column was added.
@@ -167,7 +265,10 @@ PROTECTED_PROGRAM_IDS <- c(
 is_custom_program <- function(program) {
   if (is.null(program)) return(FALSE)
   pid <- as.character(program$id %||% program$program_id %||% "")
-  pid %in% PROTECTED_PROGRAM_IDS || isTRUE(as.logical(program$is_custom %||% FALSE))
+  # Dated programs are hand-built too (and longer than the 12-week rebuild
+  # logic understands), so they are never regenerated either.
+  pid %in% PROTECTED_PROGRAM_IDS || isTRUE(as.logical(program$is_custom %||% FALSE)) ||
+    isTRUE(is_dated_program(program))
 }
 
 # Re-read the active program's workouts (call after anything that changes a
@@ -1059,6 +1160,7 @@ dashboard_page_ui <- function(program, workouts, current_date = Sys.Date()) {
   pct          <- if (total_wo > 0) round(100 * completed / total_wo) else 0L
   # Current week tracks PROGRESS, not the calendar (see program_current_week).
   current_week <- program_current_week(program, workouts, current_date)
+  dated        <- is_dated_program(program)
   goal_label   <- GOALS[[as.character(program$goal %||% "")]]$label %||%
                     tools::toTitleCase(gsub("_", " ", as.character(program$goal %||% "")))
 
@@ -1092,16 +1194,25 @@ dashboard_page_ui <- function(program, workouts, current_date = Sys.Date()) {
     div(style = "display:flex; justify-content:space-between;
                  font-size:11px; color:#555; margin-bottom:20px;",
         span(paste(completed, "sessions done")),
-        span(paste0("Week ", current_week, " of ", n_weeks))
+        span(paste0("Week ", current_week, " of ", n_weeks,
+                    if (dated) paste0(" · ", dated_week_tag(program, current_week)) else ""))
     ),
+    if (dated && !is.na(dated_size_line(program, current_week)))
+      div(style = "font-size:11px; color:#5DCAA5; margin:-14px 0 18px; text-align:right;",
+          dated_size_line(program, current_week)),
     lapply(1:n_weeks, function(w) {
       week_workouts <- if (!is.null(workouts)) workouts[workouts$week_number == w, ] else NULL
       block_char    <- c("A","B","C")[min(3L, ceiling(w/4))]
       is_current    <- isTRUE(w == current_week)
-      
+      week_label    <- if (!dated) sprintf("WEEK %d — BLOCK %s", w, block_char)
+        else if (dated_is_light_week(w, program))
+          sprintf("WEEK %d — LIGHT PHASE · %s", w, dated_week_tag(program, w))
+        else sprintf("WEEK %d — BLOCK %s · %s", w, dated_block_letter(w, program),
+                     dated_week_tag(program, w))
+
       div(class = "ct-week-row",
           div(class = paste("ct-week-label", if (is_current) "current"),
-              sprintf("WEEK %d — BLOCK %s", w, block_char)),
+              week_label),
           div(class = "ct-sessions-row",
               if (!is.null(week_workouts) && nrow(week_workouts) > 0) {
                 lapply(seq_len(nrow(week_workouts)), function(s) {

@@ -137,9 +137,33 @@ fetch_variant_last_perf <- function(active_we, user_id, token, current_week = NA
 #
 # Math: %1RM ≈ 1 / (1 + (target_reps + RIR) / 30)   [Epley inverse]
 #       suggested = e1RM × %1RM, rounded to 2.5 lb plate increments
-suggest_weight <- function(last_log, target_reps, week_number, set_type = "working") {
+#
+# DATED PROGRAMS (dated = TRUE): the target effort comes from the SLOT's own
+# rpe_target (RIR = 10 - rpe_target) — never the 12-week block RIR, which
+# drops to 1.5 from week 5 and 0.5 from week 9 and would suggest loads far
+# above an RPE-capped plan. No extra deload multiplier either: deload weeks
+# already carry a lower rpe_target. If the slot has no rpe_target, no
+# suggestion is made (safer than guessing).
+suggest_weight <- function(last_log, target_reps, week_number, set_type = "working",
+                           rpe_target = NA, dated = FALSE) {
   if (is.null(last_log)) return(NA_real_)
   if (!isTRUE(is_rep_based(set_type))) return(NA_real_)
+  if (isTRUE(dated)) {
+    rt <- suppressWarnings(as.numeric(rpe_target))
+    if (length(rt) == 0 || is.na(rt[1])) return(NA_real_)
+    w <- suppressWarnings(as.numeric(last_log$weight_lbs[1]))
+    r <- suppressWarnings(as.integer(last_log$reps_completed[1]))
+    if (length(w) == 0 || length(r) == 0 || is.na(w) || is.na(r) || w <= 0 || r <= 0)
+      return(NA_real_)
+    rpe <- suppressWarnings(as.numeric(last_log$rpe_actual[1]))
+    rir_logged <- if (length(rpe) == 1 && !is.na(rpe) && rpe >= 5 && rpe <= 10)
+                    min(4, 10 - rpe) else 0
+    e1rm <- tryCatch(estimate_1rm(w, r + rir_logged), error = \(e) NA_real_)
+    if (is.null(e1rm) || is.na(e1rm) || e1rm <= 0) return(NA_real_)
+    rir <- max(0, min(10, 10 - rt[1]))
+    wt  <- e1rm / (1 + (as.numeric(target_reps) + rir) / 30)
+    return(round(wt / 2.5) * 2.5)
+  }
   w <- suppressWarnings(as.numeric(last_log$weight_lbs[1]))
   r <- suppressWarnings(as.integer(last_log$reps_completed[1]))
   if (length(w) == 0 || length(r) == 0 || is.na(w) || is.na(r) || w <= 0 || r <= 0)
@@ -192,10 +216,35 @@ build_exercise_groups <- function(exercises) {
   list(order = group_order, map = group_map)
 }
 
+# ── STOP / SWAP RULES (dated programs only) ─────────────────
+# Shown on every session of a dated program. The stop list is always visible;
+# the swap guidance is one tap away.
+dated_safety_banner_ui <- function() {
+  div(style = paste0("background:#1a0f0a; border:1px solid #7a3b14; border-radius:10px;",
+                     "padding:10px 12px; margin-bottom:12px; font-size:11px; line-height:1.45;"),
+      div(style = "color:#fbbf24; font-weight:700; margin-bottom:3px;",
+          "Stop and call your care team if you have:"),
+      div(style = "color:#ddd;",
+          paste("vaginal bleeding, regular painful contractions, fluid leaking, shortness of",
+                "breath before exertion, dizziness or fainting, headache, chest pain, calf pain",
+                "or swelling, muscle weakness affecting balance, or reduced baby movement.")),
+      tags$details(style = "margin-top:6px;",
+        tags$summary(style = "color:#E0A94A; cursor:pointer; font-weight:600;",
+                     "Swap and carry on when…"),
+        tags$ul(style = "margin:6px 0 0 0; padding-left:16px; color:#bbb;",
+          tags$li("Lightheaded, nauseous or short of breath lying flat → use the non-supine swap now and in later sessions."),
+          tags$li("Pain at the pubic bone, SI joint, groin or hip on single-leg or wide-stance moves → Pain swap 1."),
+          tags$li("Belly pressure or discomfort on the bench or lying face-down → Pain swap 1."),
+          tags$li("Low-back pain on hinges → Cable Pull-Through or a lighter load."),
+          tags$li("Doming, pelvic heaviness or new leakage during a move → lighter load, smaller range, or the swap."),
+          tags$li("Exhale on the effort of every lift and never hold your breath. Stay at or under the RPE shown; no sets to failure."))))
+}
+
 # ── WORKOUT SCREEN UI ────────────────────────────────────────
 workout_screen_ui <- function(workout, exercises, last_perf_map,
                               set_logs_rv, timer_active,
-                              history_map = list()) {
+                              history_map = list(), program = NULL) {
+  dated <- isTRUE(is_dated_program(program))
 
   if (is.null(workout) || is.null(exercises)) {
     return(div(style = "padding:40px; text-align:center; color:#555;",
@@ -248,12 +297,19 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                     onclick = "Shiny.setInputValue('close_workout', Math.random(), {priority:'event'})"),
         div(style = "flex:1; text-align:center;",
             div(style = "font-size:10px; color:#444; text-transform:uppercase; letter-spacing:0.07em;",
-                paste0("Week ", wo$week_number, " · Day ", wo$session_number)),
+                paste0("Week ", wo$week_number, " · Day ", wo$session_number,
+                       if (dated) paste0(" · ", dated_week_tag(program, wo$week_number)) else "")),
             div(style = "font-size:15px; font-weight:700; color:#f0f0f0; line-height:1.2;",
-                wo$session_label)
+                wo$session_label),
+            if (dated && !is.na(dated_size_line(program, wo$week_number)))
+              div(style = "font-size:10px; color:#5DCAA5; margin-top:2px;",
+                  dated_size_line(program, wo$week_number))
         ),
         div(style = "width:38px; text-align:right;") # spacer to center title
     ),
+
+    # ── Stop / swap rules (dated programs only) ───────────────
+    if (dated) dated_safety_banner_ui(),
 
     # ── Session elapsed timer ─────────────────────────────────
     if (!is_review)
@@ -370,7 +426,8 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
             i        <- row_indices[ex_in_block]
             we       <- exercises[i, ]
             # Carries / isometric holds log SECONDS in the reps field.
-            rep_unit <- if (isTRUE(as.character(we$set_type) %in% c("carry", "isometric")))
+            rep_unit <- if (isTRUE(as.character(we$set_type) %in% c("carry", "isometric")) ||
+                            (dated && isTRUE(as.character(we$set_type) == "timed")))
                           " sec" else " reps"
             ex_info  <- tryCatch(we$exercises, error = \(e) NULL)
             ex_name  <- if (!is.null(ex_info) && !is.null(ex_info$name))
@@ -516,7 +573,8 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                   {
                     target_reps_mid <- (we$rep_range_low + we$rep_range_high) / 2
                     suggested_wt    <- if (!is.null(last))
-                      suggest_weight(last, target_reps_mid, wo$week_number, we$set_type)
+                      suggest_weight(last, target_reps_mid, wo$week_number, we$set_type,
+                                     rpe_target = we$rpe_target, dated = dated)
                       else NA_real_
                     if (!is.null(last)) {
                       tagList(
@@ -637,7 +695,8 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                           # First set with no current data: use Nippard-style
                           # suggestion derived from e1RM × block RIR target.
                           tr_mid <- (we$rep_range_low + we$rep_range_high) / 2
-                          sugg   <- suggest_weight(last, tr_mid, wo$week_number, we$set_type)
+                          sugg   <- suggest_weight(last, tr_mid, wo$week_number, we$set_type,
+                                                   rpe_target = we$rpe_target, dated = dated)
                           if (!is.na(sugg) && sugg > 0) sugg else last$weight_lbs
                         }
                         else NA
@@ -1036,7 +1095,11 @@ swap_modal_ui <- function(we_id, exercise_id, suggestions) {
                   } else NULL
                   best_pill <- if (isTRUE(is_best))
                     div(style = "font-size:10px;color:#1D9E75;font-weight:700;letter-spacing:0.07em;",
-                        "BEST MATCH") else NULL
+                        "BEST MATCH")
+                  else if (identical(s$group, "pain"))
+                    div(style = "font-size:10px;color:#E0A94A;font-weight:700;letter-spacing:0.07em;",
+                        paste0("PAIN SWAP ", s$pain_rank %||% ""))
+                  else NULL
                   cur_note <- if (isTRUE(s$is_curated))
                     span(style = "color:#5DCAA5;", " · recommended") else NULL
                   div(
@@ -1056,6 +1119,8 @@ swap_modal_ui <- function(we_id, exercise_id, suggestions) {
                         cur_note)
                   )
                 }
+                # Pre-chosen per-slot swaps (dated programs only; empty otherwise)
+                pain   <- Filter(function(s) identical(s$group, "pain"),      suggestions)
                 direct <- Filter(function(s) identical(s$group, "direct"),    suggestions)
                 alt    <- Filter(function(s) identical(s$group, "alternate"), suggestions)
                 section <- function(title, items, best_first) {
@@ -1068,6 +1133,7 @@ swap_modal_ui <- function(we_id, exercise_id, suggestions) {
                   )
                 }
                 tagList(
+                  section("Pain swaps — pre-chosen for this slot", pain, FALSE),
                   section("Direct swaps — same movement",   direct, TRUE),
                   section("Other options — same muscles",    alt,    length(direct) == 0)
                 )
@@ -1126,7 +1192,8 @@ swap_modal_ui <- function(we_id, exercise_id, suggestions) {
 # Read-only view of an upcoming session. Shown when the user taps
 # an incomplete session card on the dashboard. From here they can
 # choose Start Session (→ logging screen) or Back.
-workout_preview_ui <- function(workout, exercises) {
+workout_preview_ui <- function(workout, exercises, program = NULL) {
+  dated <- isTRUE(is_dated_program(program))
   if (is.null(workout) || is.null(exercises))
     return(div(style = "padding:40px; text-align:center; color:#555;",
                "Loading preview..."))
@@ -1172,11 +1239,17 @@ workout_preview_ui <- function(workout, exercises) {
         div(style = "flex:1; text-align:center;",
             div(style = "font-size:10px; color:#444; text-transform:uppercase; letter-spacing:0.07em;",
                 paste0("Week ", wo$week_number, " · Day ", wo$session_number,
+                       if (dated) paste0(" · ", dated_week_tag(program, wo$week_number)) else "",
                        " · Preview")),
             div(style = "font-size:15px; font-weight:700; color:#f0f0f0; line-height:1.2;",
-                wo$session_label)),
+                wo$session_label),
+            if (dated && !is.na(dated_size_line(program, wo$week_number)))
+              div(style = "font-size:10px; color:#5DCAA5; margin-top:2px;",
+                  dated_size_line(program, wo$week_number))),
         div(style = "width:38px;")
     ),
+
+    if (dated) dated_safety_banner_ui(),
 
     # Stats grid
     div(style = "display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;
@@ -1367,12 +1440,14 @@ swap_patch_for <- function(nx, orig_set_type) {
 #    scoped PATCH, a sanity cap, and an audit row per changed slot.
 apply_block_swap <- function(program_id, user_id, token, from_week,
                              old_ex_id, new_ex_id, patch_extra = list(),
-                             skip_we_id = NULL) {
+                             skip_we_id = NULL, program = NULL) {
   if (!.is_uuid(program_id) || !.is_uuid(old_ex_id) || !.is_uuid(new_ex_id) ||
       identical(old_ex_id, new_ex_id)) return(0L)
   fw <- suppressWarnings(as.integer(from_week))
-  if (is.na(fw) || fw < 1L || fw > 12L) return(0L)
-  bb <- block_bounds(fw)
+  # Dated programs run longer than 12 weeks; everything else keeps the 12 cap.
+  max_week <- if (isTRUE(is_dated_program(program))) .prog_weeks(program) else 12L
+  if (is.na(fw) || fw < 1L || fw > max_week) return(0L)
+  bb <- block_bounds(fw, program)
   wks <- sb_select("workouts",
     sprintf("?program_id=eq.%s&week_number=gte.%d&week_number=lte.%d&completed_at=is.null&select=id",
             program_id, fw, bb[2]), token = token)
@@ -1768,10 +1843,16 @@ setup_workout_server <- function(input, output, session, rv) {
       exclude_ids <- tryCatch(
         setdiff(unique(as.character(rv$active_exercises$exercise_id)), rv$swap_ex_id),
         error = \(e) character(0))
+      # Dated programs: this slot's pre-chosen pain swaps go first.
+      pref_ids <- if (isTRUE(is_dated_program(rv$program))) tryCatch({
+        row <- rv$active_exercises[rv$active_exercises$id == rv$swap_we_id, , drop = FALSE]
+        as.character(c(row$swap_pref_1_id[1] %||% NA, row$swap_pref_2_id[1] %||% NA))
+      }, error = \(e) character(0)) else character(0)
       rv$swap_suggestions <- get_swap_suggestions(
         current_ex_id  = rv$swap_ex_id,
         user_equipment = user_equip,
-        exclude_ids    = exclude_ids
+        exclude_ids    = exclude_ids,
+        pref_ids       = pref_ids
       )
     }, error = function(e) {
       message("Swap suggestion error: ", e$message)
@@ -1842,7 +1923,8 @@ setup_workout_server <- function(input, output, session, rv) {
       n_more <- tryCatch(
         apply_block_swap(as.character(rv$program$id), rv$user_id, rv$token,
                          rv$active_workout$week_number[1], old_ex_id, new_ex_id,
-                         patch_extra = extra, skip_we_id = we_id),
+                         patch_extra = extra, skip_we_id = we_id,
+                         program = rv$program),
         error = \(e) { message("Block swap error: ", e$message); 0L })
     }
 
@@ -1897,7 +1979,8 @@ setup_workout_server <- function(input, output, session, rv) {
 #   id, name, primary_muscles(chr), equipment_label, rep_low, rep_high,
 #   group ("direct"|"alternate"), level ("easier"|"harder"|NA), is_curated
 get_swap_suggestions <- function(current_ex_id, user_equipment,
-                                 exclude_ids = character(0), max_n = 8L) {
+                                 exclude_ids = character(0), max_n = 8L,
+                                 pref_ids = character(0)) {
 
   parse_arr <- function(val) {
     if (is.list(val))      return(tolower(trimws(unlist(val))))
@@ -1937,7 +2020,28 @@ get_swap_suggestions <- function(current_ex_id, user_equipment,
                 tryCatch(cur$substitution_2[1], error = \(e) NA)))))
   subs     <- subs[nchar(subs) > 0]
 
-  excl <- unique(c(current_ex_id, exclude_ids))
+  # Pre-chosen per-slot swaps (dated programs only — pref_ids is empty for
+  # everything else, so this block is a no-op and the menu is unchanged).
+  # Listed first, in order, still equipment-filtered, never duplicated below.
+  pain <- list()
+  pref_ids <- unique(as.character(pref_ids))
+  pref_ids <- pref_ids[!is.na(pref_ids) & nchar(pref_ids) > 0]
+  for (k in seq_along(pref_ids)) {
+    p <- pool[pool$id == pref_ids[k], , drop = FALSE]
+    if (nrow(p) == 0 || pref_ids[k] == current_ex_id) next
+    eqp <- parse_arr(p$equipment_required[[1]])
+    if (!has_equipment(eqp)) next
+    pain[[length(pain) + 1L]] <- list(
+      id = p$id[1], name = as.character(p$name[1]),
+      primary_muscles = parse_arr(p$primary_muscles[[1]]),
+      equipment_label = equip_label(eqp),
+      rep_low  = p$default_rep_range_low[1]  %||% 8L,
+      rep_high = p$default_rep_range_high[1] %||% 12L,
+      group = "pain", pain_rank = k, level = exercise_level(p$name[1]),
+      is_curated = FALSE, score = Inf)
+  }
+
+  excl <- unique(c(current_ex_id, exclude_ids, vapply(pain, \(s) s$id, "")))
   out  <- list()
   for (i in seq_len(nrow(pool))) {
     id <- pool$id[i]
@@ -1974,7 +2078,7 @@ get_swap_suggestions <- function(current_ex_id, user_equipment,
       is_curated = tolower(nm) %in% subs,
       score = score)
   }
-  if (length(out) == 0) return(list())
+  if (length(out) == 0) return(pain)
   out <- out[order(-vapply(out, \(x) x$score, numeric(1)))]
-  head(out, max_n)
+  c(pain, head(out, max_n))
 }
