@@ -12,26 +12,13 @@ fetch_all_programs <- function(user_id, token) {
     token = token)
 }
 
-fetch_program_prs <- function(program_id, user_id, token) {
-  # PRs set during a specific program (joined via workouts)
-  sb_select("personal_records",
-    sprintf("?user_id=eq.%s&order=max_weight_lbs.desc&limit=5", user_id),
-    token = token)
-}
-
 # ── SKIP WORKOUT ──────────────────────────────────────────────
+# (Un-skipping happens automatically: finishing a skipped session clears it.)
 
 skip_workout <- function(workout_id, token) {
   sb_update("workouts",
     sprintf("?id=eq.%s", workout_id),
     list(is_skipped = TRUE),
-    token = token)
-}
-
-unskip_workout <- function(workout_id, token) {
-  sb_update("workouts",
-    sprintf("?id=eq.%s", workout_id),
-    list(is_skipped = FALSE),
     token = token)
 }
 
@@ -219,7 +206,7 @@ skip_modal_ui <- function(workout_id, session_label) {
       div(style = "font-size:13px; color:#555; margin-bottom:4px;",
           session_label),
       div(style = "font-size:12px; color:#444; margin-bottom:20px; line-height:1.5;",
-          "Skipped sessions are greyed out on your calendar and count against your streak. You can un-skip later."),
+          "Skipped sessions are greyed out on your calendar and count against your streak. You can still open and complete it later — that un-skips it."),
       div(style = "display:flex; gap:8px;",
         tags$button("Cancel",
           style = "flex:1; background:#1e1e1e; color:#aaa; border:1px solid #262626;
@@ -321,10 +308,15 @@ setup_program_server <- function(input, output, session, rv) {
 
   # ── Skip workout ──────────────────────────────────────────
   observeEvent(input$skip_workout_prompt, {
-    parts <- strsplit(input$skip_workout_prompt, "\\|")[[1]]
-    if (length(parts) < 2) return()
-    rv$skip_workout_id    <- parts[1]
-    rv$skip_session_label <- parts[2]
+    wid <- strsplit(input$skip_workout_prompt %||% "", "|", fixed = TRUE)[[1]][1]
+    if (!.is_uuid(wid)) return()
+    # Label looked up server-side (the dashboard only sends the id).
+    lbl <- tryCatch({
+      w <- rv$workouts[as.character(rv$workouts$id) == wid, ]
+      if (nrow(w) > 0) sprintf("Week %s · %s", w$week_number[1], w$session_label[1]) else "Session"
+    }, error = \(e) "Session")
+    rv$skip_workout_id    <- wid
+    rv$skip_session_label <- lbl
   })
 
   observeEvent(input$cancel_skip, {
@@ -335,9 +327,12 @@ setup_program_server <- function(input, output, session, rv) {
   observeEvent(input$confirm_skip, {
     req(rv$token)
     wid <- input$confirm_skip
-    resp <- skip_workout(wid, rv$token)
-    if (resp$status_code %in% c(200, 201, 204)) {
-      if (!is.null(rv$program)) refresh_workouts()
+    if (!.is_uuid(wid) || !identical(wid, rv$skip_workout_id)) return()
+    resp <- tryCatch(skip_workout(wid, rv$token), error = \(e) NULL)
+    if (sb_ok(resp)) {
+      # Global helper — the old call hit a server()-local function that
+      # doesn't exist in this scope, which crashed the session.
+      refresh_workouts(rv)
       showNotification("Session skipped.", type = "message", duration = 2)
     } else {
       showNotification("Error skipping session.", type = "error")
@@ -442,31 +437,40 @@ setup_program_server <- function(input, output, session, rv) {
       del_in_chunks <- function(table, key, ids) {
         ok <- TRUE
         for (grp in split(ids, ceiling(seq_along(ids) / 50))) {
-          r <- sb_delete(table,
+          r <- tryCatch(sb_delete(table,
             sprintf("?%s=in.(%s)", key, paste(grp, collapse = ",")),
-            token = rv$token)
-          if (!r$status_code %in% c(200, 201, 204)) ok <- FALSE
+            token = rv$token), error = \(e) NULL)
+          if (!sb_ok(r)) ok <- FALSE
         }
         ok
       }
 
+      # Order matters: exercise_swaps rows reference workout_exercises, so they
+      # go first — otherwise the workout_exercises delete can fail AFTER the set
+      # logs are already gone. Stop at the first failure.
       cascade_ok <- TRUE
       if (!is.null(wkts) && nrow(wkts) > 0) {
         wes <- sb_select("workout_exercises",
           sprintf("?workout_id=in.(%s)&select=id", paste(wkts$id, collapse = ",")),
           token = rv$token)
-        if (!is.null(wes) && nrow(wes) > 0)
-          cascade_ok <- del_in_chunks("workout_set_logs", "workout_exercise_id", wes$id) && cascade_ok
-        cascade_ok <- del_in_chunks("workout_exercises", "workout_id", wkts$id) && cascade_ok
-        r_w <- sb_delete("workouts",
-          sprintf("?program_id=eq.%s&user_id=eq.%s", pid, rv$user_id),
-          token = rv$token)
-        if (!r_w$status_code %in% c(200, 201, 204)) cascade_ok <- FALSE
+        if (!is.null(wes) && nrow(wes) > 0) {
+          cascade_ok <- del_in_chunks("exercise_swaps", "workout_exercise_id", wes$id)
+          if (cascade_ok)
+            cascade_ok <- del_in_chunks("workout_set_logs", "workout_exercise_id", wes$id)
+        }
+        if (cascade_ok)
+          cascade_ok <- del_in_chunks("workout_exercises", "workout_id", wkts$id)
+        if (cascade_ok) {
+          r_w <- sb_delete("workouts",
+            sprintf("?program_id=eq.%s&user_id=eq.%s", pid, rv$user_id),
+            token = rv$token)
+          cascade_ok <- sb_ok(r_w)
+        }
       }
 
       if (!cascade_ok) {
         showNotification(
-          "Couldn't fully remove this program's sessions — nothing was deleted. Please try again.",
+          "Couldn't finish deleting this program — part of it may already be removed. Please try again.",
           type = "error", duration = 6)
         rv$delete_program_id   <- NULL
         rv$delete_program_name <- NULL
@@ -492,6 +496,7 @@ setup_program_server <- function(input, output, session, rv) {
           rv$nav_tab  <- "dashboard"
         }
 
+        rv$all_logs <- NULL   # its sets are gone — Progress must refetch
         showNotification("Program deleted.", type = "message", duration = 3)
       } else {
         showNotification("Error deleting program.", type = "error")
@@ -508,23 +513,22 @@ setup_program_server <- function(input, output, session, rv) {
   observeEvent(input$reactivate_program, {
     req(rv$token, rv$user_id)
     pid <- input$reactivate_program
-    if (is.null(pid) || nchar(pid) == 0) return()
+    if (!.is_uuid(pid %||% "")) return()
 
-    # Deactivate all currently active programs for this user
-    tryCatch(
-      sb_update("programs",
-        sprintf("?user_id=eq.%s&is_active=eq.true", rv$user_id),
-        list(is_active = FALSE),
-        token = rv$token),
-      error = \(e) NULL)
-
-    # Activate the selected program (scoped to user for RLS safety)
-    resp <- sb_update("programs",
+    # Activate the selected program FIRST (scoped to user for RLS safety),
+    # then retire the others — so a failure never leaves zero active programs.
+    resp <- tryCatch(sb_update("programs",
       sprintf("?id=eq.%s&user_id=eq.%s", pid, rv$user_id),
       list(is_active = TRUE),
-      token = rv$token)
+      token = rv$token), error = \(e) NULL)
 
-    if (resp$status_code %in% c(200, 201, 204)) {
+    if (sb_ok(resp)) {
+      tryCatch(
+        sb_update("programs",
+          sprintf("?user_id=eq.%s&is_active=eq.true&id=neq.%s", rv$user_id, pid),
+          list(is_active = FALSE),
+          token = rv$token),
+        error = \(e) NULL)
       prog <- tryCatch(
         sb_select("programs", sprintf("?id=eq.%s&user_id=eq.%s", pid, rv$user_id),
                   token = rv$token),
@@ -537,6 +541,7 @@ setup_program_server <- function(input, output, session, rv) {
           token = rv$token),
         error = \(e) NULL)
       rv$workouts <- workouts
+      rv$streak   <- calculate_streak(rv$workouts, rv$program)
 
       refreshed <- tryCatch(
         fetch_all_programs(rv$user_id, rv$token), error = \(e) NULL)
@@ -547,7 +552,7 @@ setup_program_server <- function(input, output, session, rv) {
       showNotification("Program re-activated!", type = "message", duration = 3)
     } else {
       showNotification(
-        paste0("Error re-activating program (HTTP ", resp$status_code, ")."),
+        paste0("Error re-activating program (HTTP ", resp$status_code %||% "?", ")."),
         type = "error")
     }
   })

@@ -116,16 +116,9 @@ SLOT_TIME_COST <- list(
   compound       = 10,  # 3 working sets, 2-3 min rest
   isolation      = 5,   # 2 sets, 60-90s rest
   plyometric     = 7,   # 3 explosive sets, low reps but long-ish recovery
-  isometric      = 5,   # short timed holds
-  superset_block = 8    # paired isolation, ~1.5x a solo isolation
+  isometric      = 5    # short timed holds
 )
-
-# Targets — generator fills slots until budget is met, trims from bottom.
-SESSION_LENGTH_BUDGETS <- list(
-  `30` = 30L,
-  `45` = 45L,
-  `60` = 60L
-)
+# (Supersets are costed as 0.75× per leg in slot_time_cost().)
 
 # ── GOAL DEFINITIONS ─────────────────────────────────────────
 GOAL_DEFINITIONS <- list(
@@ -153,9 +146,10 @@ GOAL_DEFINITIONS <- list(
     detail   = paste(
       "Pulling emphasis: lats, mid-back, biceps, and rear delts get 1.2-1.4x",
       "hypertrophy volume. Other muscles drop to maintenance.\n\n",
-      "If onboarding pull-up baseline is < 3 reps, Block A prescribes band-assisted",
-      "and eccentric-only pull-ups. The generator auto-progresses to strict",
-      "pull-ups in Block B/C once you log enough quality reps."
+      "If your onboarding pull-up baseline is under 3 strict reps, every block",
+      "favours assisted pull-ups and lat pulldowns over strict pull-ups. Once you",
+      "can do 3+, start a new program with the higher baseline to switch to strict",
+      "and weighted work."
     )
   ),
   running_support = list(
@@ -335,7 +329,7 @@ methodology_modal_ui <- function() {
       div(style = "background:#161616; border:1px solid #222; border-radius:10px;
                    padding:12px 14px; margin-bottom:14px; font-size:11px; color:#aaa; line-height:1.6;",
           tags$b(style = "color:#5DCAA5;", "Beginner."),
-          " Sits at the low end of MAV. Less recovery debt while patterns groove.",
+          " Sits at the low end of MAV. Less recovery debt while patterns groove, and advanced progressions (Nordics, pistols, sissy squats, deficit/weighted variants) are avoided.",
           br(), br(),
           tags$b(style = "color:#5DCAA5;", "Intermediate."),
           " Mid-MAV. The default.",
@@ -351,7 +345,7 @@ methodology_modal_ui <- function() {
           "The app ",
           tags$b(style = "color:#5DCAA5;", "suggests"),
           " a starting weight based on your last logged performance — it doesn't prescribe one. ",
-          "Suggestions come from your estimated 1RM (Epley/Brzycki) scaled to the block's RIR target. ",
+          "Suggestions come from your estimated 1RM (Epley/Brzycki, adjusted for the RPE you logged) scaled to this week's RIR target. Deload-week sets are ignored so the next block doesn't start too light. ",
           "You always pick the weight. If a suggestion feels too easy or too hard, override it; the next session's suggestion will adapt."
       ),
 

@@ -20,12 +20,19 @@ library(plotly)
 #   SUPABASE_URL
 #   SUPABASE_ANON_KEY
 #   SUPABASE_SERVICE_KEY
-#   ANTHROPIC_API_KEY
 
 SUPABASE_URL         <- Sys.getenv("SUPABASE_URL")
 SUPABASE_ANON_KEY    <- Sys.getenv("SUPABASE_ANON_KEY")
 SUPABASE_SERVICE_KEY <- Sys.getenv("SUPABASE_SERVICE_KEY")
-ANTHROPIC_API_KEY    <- Sys.getenv("ANTHROPIC_API_KEY")
+
+# Local time zone used for anything shown to the user as a DATE (history,
+# progress, charts). Timestamps are stored in UTC; grouping by the UTC date
+# split/misdated evening sessions. Override with CATRACK_TZ if needed.
+APP_TZ <- Sys.getenv("CATRACK_TZ", "America/Denver")
+
+# Every Supabase call gets a hard timeout: one R process serves both users,
+# so a hung request would otherwise freeze the whole app.
+HTTP_TIMEOUT_S <- 20
 
 # ── KIOSK AUTO-LOGIN ────────────────────────────────────────
 # Two friends share this app. Each signs in by USERNAME (no password typed);
@@ -73,6 +80,114 @@ if (length(missing_keys) > 0)
   a
 }
 
+# ── SHARED HELPERS ───────────────────────────────────────────
+# These live at global scope on purpose. The setup_*_server() functions are
+# defined in their own files at global scope, so they CANNOT see closures
+# defined inside server() — calling one (e.g. the old server-local
+# safe_nrow / refresh_workouts) failed at runtime.
+
+safe_nrow <- function(x) {
+  if (is.null(x)) return(0L)
+  if (is.data.frame(x)) return(nrow(x))
+  if (is.list(x)) return(length(x))
+  0L
+}
+
+.is_uuid <- function(x) is.character(x) && length(x) == 1 && !is.na(x) &&
+  grepl("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$", x)
+
+# Current time as a real UTC ISO-8601 string (the old format() stamped LOCAL
+# time with a "Z", which is only right when the server happens to run UTC).
+utc_now <- function() format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+
+# Parse a Supabase timestamp ("2026-09-17T12:37:00.123456+00:00") as UTC.
+# Supabase always returns UTC; fractional seconds + offset are dropped.
+parse_utc <- function(ts) {
+  s <- sub("(\\.\\d+)?([+-]\\d\\d:?\\d\\d|Z)?$", "", as.character(ts))
+  s <- sub(" ", "T", s, fixed = TRUE)
+  suppressWarnings(as.POSIXct(s, format = "%Y-%m-%dT%H:%M:%S", tz = "UTC"))
+}
+
+# Calendar date of a Supabase timestamp in the user's time zone (APP_TZ).
+local_date <- function(ts) as.Date(parse_utc(ts), tz = APP_TZ)
+
+# Set types whose "reps" field is real reps (so e1RM / PRs / volume make
+# sense). Carries and isometric holds log SECONDS; plyometrics are power work.
+NON_REP_SET_TYPES <- c("carry", "isometric", "plyometric", "timed")
+is_rep_based <- function(set_type) {
+  st <- as.character(set_type)
+  is.na(st) | !(st %in% NON_REP_SET_TYPES)
+}
+
+is_done_value <- function(x) {
+  !is.null(x) && length(x) > 0 && !is.na(x[1]) && nchar(as.character(x[1])) > 5
+}
+
+# Week-in-program helpers. Blocks are weeks 1-4 / 5-8 / 9-12; week 4 of each
+# block is the deload.
+block_bounds  <- function(week) {
+  w <- max(1L, min(12L, as.integer(week)))
+  first <- ((w - 1L) %/% 4L) * 4L + 1L
+  c(first, first + 3L)
+}
+is_deload_week <- function(week) {
+  w <- suppressWarnings(as.integer(week))
+  !is.na(w) & ((w - 1L) %% 4L) + 1L == 4L
+}
+
+# The program's CURRENT week is PROGRESS-based (deliberate — see design notes):
+# the earliest week that still has an unfinished (not completed, not skipped)
+# session. Falls back to the calendar estimate only before workouts exist.
+# Shared by the dashboard, the deload banner, and program regeneration.
+program_current_week <- function(program, workouts, current_date = Sys.Date()) {
+  if (is.null(program)) return(1L)
+  n_weeks <- as.integer(program$total_weeks %||% 12L)
+  wk <- if (!is.null(workouts) && safe_nrow(workouts) > 0 &&
+            all(c("week_number", "completed_at") %in% names(workouts))) {
+    done_or_skip <- vapply(seq_len(nrow(workouts)), function(i) {
+      is_done_value(workouts$completed_at[i]) ||
+        isTRUE(tryCatch(as.logical(workouts$is_skipped[i]), error = \(e) FALSE))
+    }, logical(1))
+    unfinished <- suppressWarnings(as.integer(workouts$week_number[!done_or_skip]))
+    unfinished <- unfinished[!is.na(unfinished)]
+    if (length(unfinished) > 0) min(unfinished) else n_weeks
+  } else {
+    start <- tryCatch(as.Date(program$start_date), error = \(e) current_date)
+    as.integer(floor(as.numeric(current_date - start) / 7)) + 1L
+  }
+  max(1L, min(n_weeks, as.integer(wk)))
+}
+
+# Imported / hand-built programs must never be regenerated (that would replace
+# the athlete's own exercises). Uses programs.is_custom when the column exists,
+# plus a hard-coded list for programs imported before the column was added.
+PROTECTED_PROGRAM_IDS <- c(
+  "6f36667e-b6c5-4184-8794-bf8773525e78"   # Carissa's 12-week strength + trail plan
+)
+is_custom_program <- function(program) {
+  if (is.null(program)) return(FALSE)
+  pid <- as.character(program$id %||% program$program_id %||% "")
+  pid %in% PROTECTED_PROGRAM_IDS || isTRUE(as.logical(program$is_custom %||% FALSE))
+}
+
+# Re-read the active program's workouts (call after anything that changes a
+# workout's status) and recompute the streak.
+refresh_workouts <- function(rv) {
+  if (is.null(rv$token) || is.null(rv$program)) return(invisible(FALSE))
+  ok <- tryCatch({
+    workouts <- sb_select("workouts",
+                          sprintf("?program_id=eq.%s&order=week_number,session_number",
+                                  rv$program$id),
+                          token = rv$token)
+    rv$workouts <- if (safe_nrow(workouts) > 0) workouts else NULL
+    rv$streak   <- calculate_streak(rv$workouts, rv$program)
+    TRUE
+  }, error = function(e) {
+    message("refresh_workouts error: ", conditionMessage(e)); FALSE
+  })
+  invisible(ok)
+}
+
 for (f in c("methodology.R", "program_generation.R", "workout_screen.R", "progress_screen.R",
             "program_screen.R", "profile_screen.R", "workout_summary.R")) {
   tryCatch(
@@ -83,34 +198,38 @@ for (f in c("methodology.R", "program_generation.R", "workout_screen.R", "progre
 
 # ── SUPABASE AUTH HELPERS ────────────────────────────────────
 
-sb_login <- function(email, password) {
-  resp <- request(paste0(SUPABASE_URL, "/auth/v1/token?grant_type=password")) |>
+.sb_auth_post <- function(path, body) {
+  resp <- request(paste0(SUPABASE_URL, path)) |>
     req_headers(
       "apikey"       = SUPABASE_ANON_KEY,
       "Content-Type" = "application/json"
     ) |>
-    req_body_raw(toJSON(list(email = email, password = password), auto_unbox = TRUE)) |>
+    req_body_raw(toJSON(body, auto_unbox = TRUE)) |>
     req_method("POST") |>
+    req_timeout(HTTP_TIMEOUT_S) |>
     req_error(is_error = \(r) FALSE) |>
     req_perform()
-  list(status = resp$status_code, body = fromJSON(resp_body_string(resp)))
+  list(status = resp$status_code,
+       body   = tryCatch(fromJSON(resp_body_string(resp)), error = \(e) list()))
 }
 
-sb_signup <- function(email, password) {
-  resp <- request(paste0(SUPABASE_URL, "/auth/v1/signup")) |>
-    req_headers(
-      "apikey"       = SUPABASE_ANON_KEY,
-      "Content-Type" = "application/json"
-    ) |>
-    req_body_raw(toJSON(list(email = email, password = password), auto_unbox = TRUE)) |>
-    req_method("POST") |>
-    req_error(is_error = \(r) FALSE) |>
-    req_perform()
-  list(status = resp$status_code, body = fromJSON(resp_body_string(resp)))
-}
+sb_login <- function(email, password)
+  .sb_auth_post("/auth/v1/token?grant_type=password",
+                list(email = email, password = password))
+
+sb_refresh <- function(refresh_token)
+  .sb_auth_post("/auth/v1/token?grant_type=refresh_token",
+                list(refresh_token = refresh_token))
 
 # ── SUPABASE DATA HELPERS ────────────────────────────────────
 # All user-facing calls pass the user's JWT so RLS applies.
+
+# JSON body for PostgREST. null = "null" matters: jsonlite's default encodes an
+# R NULL as {} — which PostgREST rejects for numeric columns (blank weight /
+# RPE sets failed to save) and stored as the literal text "{}" in notes.
+.sb_json <- function(data) {
+  toJSON(data, auto_unbox = TRUE, na = "null", null = "null")
+}
 
 .sb_req <- function(path, token = NULL) {
   key <- if (!is.null(token)) token else SUPABASE_ANON_KEY
@@ -120,29 +239,54 @@ sb_signup <- function(email, password) {
       "Authorization" = paste("Bearer", key),
       "Content-Type"  = "application/json"
     ) |>
+    req_timeout(HTTP_TIMEOUT_S) |>
     req_error(is_error = \(r) FALSE)
 }
 
-sb_select <- function(table, params = "", token = NULL) {
-  resp <- .sb_req(paste0(table, params), token) |> req_perform()
-  if (resp$status_code != 200) return(NULL)
+# Parse a PostgREST JSON array. fromJSON returns list() for empty arrays;
+# normalise so callers can safely use: !is.null(x) && nrow(x) > 0
+.sb_parse <- function(resp) {
   result <- tryCatch(
     fromJSON(resp_body_string(resp), simplifyDataFrame = TRUE),
-    error = \(e) NULL
-  )
-  # fromJSON returns list() for empty arrays; normalise so callers
-  # can safely use: !is.null(x) && nrow(x) > 0
+    error = \(e) NULL)
   if (is.null(result)) return(NULL)
   if (is.list(result) && !is.data.frame(result) && length(result) == 0) return(NULL)
   if (is.data.frame(result) && nrow(result) == 0) return(NULL)
   result
 }
 
+sb_select <- function(table, params = "", token = NULL) {
+  resp <- .sb_req(paste0(table, params), token) |>
+    req_retry(max_tries = 2, retry_on_failure = TRUE,
+              is_transient = \(r) resp_status(r) %in% c(429, 502, 503, 504)) |>
+    req_perform()
+  if (resp$status_code != 200) return(NULL)
+  .sb_parse(resp)
+}
+
+# Like sb_select but follows pagination, so results aren't silently capped by
+# the project's API "Max rows" setting (1000 by default on Supabase).
+sb_select_all <- function(table, params = "", token = NULL,
+                          page_size = 1000L, max_rows = 20000L) {
+  out <- list(); offset <- 0L
+  sep <- if (grepl("?", params, fixed = TRUE)) "&" else "?"
+  repeat {
+    page <- sb_select(table, sprintf("%s%slimit=%d&offset=%d",
+                                     params, sep, page_size, offset), token)
+    if (is.null(page) || nrow(page) == 0) break
+    out[[length(out) + 1L]] <- page
+    if (nrow(page) < page_size || offset + page_size >= max_rows) break
+    offset <- offset + page_size
+  }
+  if (length(out) == 0) return(NULL)
+  if (length(out) == 1) return(out[[1]])
+  jsonlite::rbind_pages(out)
+}
+
 sb_insert <- function(table, data, token = NULL) {
   .sb_req(table, token) |>
     req_headers("Prefer" = "return=representation") |>
-    req_body_raw(toJSON(if (is.data.frame(data)) data else list(data),
-                        auto_unbox = TRUE, na = "null")) |>
+    req_body_raw(.sb_json(if (is.data.frame(data)) data else list(data))) |>
     req_method("POST") |>
     req_perform()
 }
@@ -150,10 +294,14 @@ sb_insert <- function(table, data, token = NULL) {
 sb_upsert <- function(table, data, token = NULL) {
   .sb_req(table, token) |>
     req_headers("Prefer" = "resolution=merge-duplicates,return=representation") |>
-    req_body_raw(toJSON(if (is.data.frame(data)) data else list(data),
-                        auto_unbox = TRUE, na = "null")) |>
+    req_body_raw(.sb_json(if (is.data.frame(data)) data else list(data))) |>
     req_method("POST") |>
     req_perform()
+}
+
+# TRUE when a write call came back 2xx. Accepts NULL (a caught network error).
+sb_ok <- function(resp) {
+  !is.null(resp) && isTRUE(resp$status_code %in% c(200L, 201L, 204L))
 }
 
 # A write filter must scope to specific rows. An empty / collapsed filter on a
@@ -174,7 +322,7 @@ sb_update <- function(table, filter_params, data, token = NULL) {
   }
   .sb_req(paste0(table, filter_params), token) |>
     req_headers("Prefer" = "return=representation") |>
-    req_body_raw(toJSON(data, auto_unbox = TRUE, na = "null")) |>
+    req_body_raw(.sb_json(data)) |>
     req_method("PATCH") |>
     req_perform()
 }
@@ -188,19 +336,6 @@ sb_delete <- function(table, filter_params, token = NULL) {
   .sb_req(paste0(table, filter_params), token) |>
     req_method("DELETE") |>
     req_perform()
-}
-
-sb_refresh <- function(refresh_token) {
-  resp <- request(paste0(SUPABASE_URL, "/auth/v1/token?grant_type=refresh_token")) |>
-    req_headers(
-      "apikey"       = SUPABASE_ANON_KEY,
-      "Content-Type" = "application/json"
-    ) |>
-    req_body_raw(toJSON(list(refresh_token = refresh_token), auto_unbox = TRUE)) |>
-    req_method("POST") |>
-    req_error(is_error = \(r) FALSE) |>
-    req_perform()
-  list(status = resp$status_code, body = tryCatch(fromJSON(resp_body_string(resp)), error = \(e) list()))
 }
 
 # ── CONSTANTS ────────────────────────────────────────────────
@@ -388,10 +523,8 @@ catrack_logo_svg <- function(size = "full", color = "#1D9E75") {
 # ui.R and server.R (split-file Shiny shares global.R only).
 
 # Global runtime JS — session restore, keep-alive heartbeat, custom-message
-# handlers, offline/disconnect self-heal, back-button guard, and password-
-# recovery hash detection. Mounted ONCE in ui.R so it loads on every page.
-# (It used to live inside login_page_ui, which no longer renders in normal
-# kiosk operation, so these reliability features would otherwise never load.)
+# handlers, offline/disconnect self-heal, and back-button guard. Mounted ONCE
+# in ui.R so it loads on every page.
 catrack_runtime_js <- function() {
       tags$script(HTML('
       (function() {
@@ -643,14 +776,6 @@ catrack_runtime_js <- function() {
             if (document.visibilityState === "visible") ctArm();
           });
         }
-
-        // ── Supabase password recovery from URL hash ──────────────
-        var h = window.location.hash + window.location.search;
-        if (h.indexOf("type=recovery") !== -1) {
-          setTimeout(function() {
-            Shiny.setInputValue("url_recovery_token", h, {priority:"event"});
-          }, 800);
-        }
       })();
     '))
 }
@@ -666,24 +791,6 @@ loading_page_ui <- function() {
         "border-radius:50%; animation:ctspin 0.9s linear infinite;")),
       div(style = "font-size:12px; color:#555;", "Loading your training…"),
       tags$style(HTML("@keyframes ctspin{to{transform:rotate(360deg)}}"))
-  )
-}
-
-# Fallback login form. In normal kiosk operation the app auto-logs-in from the
-# CATRACK_EMAIL / CATRACK_PASSWORD env vars, so this is never shown; it appears
-# only if those are unset or the auto-login fails, so the app never bricks.
-login_page_ui <- function(mode = "login") {
-  div(class = "ct-onboard-step",
-      div(class = "ct-logo-wrap", catrack_logo_svg("full")),
-      div(class = "ct-tagline", "Science-based training. Built around you."),
-      div(class = "ct-auth-card",
-          h5("Sign in", style = "font-weight:700; margin-bottom:20px;"),
-          textInput("auth_email", "Email", placeholder = "you@example.com"),
-          passwordInput("auth_password", "Password", placeholder = "••••••••"),
-          uiOutput("auth_error"),
-          tags$button("Log in", class = "ct-btn-primary",
-                      onclick = "Shiny.setInputValue('auth_action', 'login', {priority:'event'})")
-      )
   )
 }
 
@@ -823,6 +930,7 @@ onboarding_page_ui <- function(step, values = list()) {
                                  div(class = "ct-sess-date",
                                      "Running support runs a low-volume, legs-biased full-body plan every session — no split to choose."))
                            else
+                           tagList(
                            div(style = "display:flex; flex-direction:column; gap:8px;",
                                lapply(names(SPLIT_OPTIONS), function(label) {
                                  val    <- SPLIT_OPTIONS[[label]]
@@ -837,6 +945,15 @@ onboarding_page_ui <- function(step, values = list()) {
                                                                         push_pull_legs = "Separate pushing, pulling, and leg days",
                                                                         upper_lower    = "Alternate upper and lower body days")))
                                })
+                           ),
+                           # Push/Pull/Legs and Upper/Lower need 3+ days to
+                           # split cleanly; at 2x/week the generator runs two
+                           # full-body sessions (lower- / upper-focused). Say so
+                           # instead of silently substituting.
+                           if (isTRUE(as.integer(values$sessions_per_week) == 2L) &&
+                               isTRUE(values$split_style %in% c("push_pull_legs", "upper_lower")))
+                             div(class = "ct-coaching-tip", style = "margin-top:8px;",
+                                 "At 2 days/week this runs as two full-body sessions (lower-focus + upper-focus) so every muscle still gets trained.")
                            )
                          ),
                          "4" = tagList(
@@ -940,36 +1057,17 @@ dashboard_page_ui <- function(program, workouts, current_date = Sys.Date()) {
   } else 0L
   total_wo     <- if (!is.null(workouts)) nrow(workouts) else 0L
   pct          <- if (total_wo > 0) round(100 * completed / total_wo) else 0L
-  start        <- as.Date(program$start_date)
-  # Current week tracks PROGRESS, not the calendar: it is the earliest week that
-  # still has an unfinished (not completed, not skipped) session. Someone who
-  # trains slower than one block per week shouldn't be pushed ahead of where they
-  # actually are. Falls back to the date estimate only before any workouts exist.
-  current_week <- local({
-    if (!is.null(workouts) && nrow(workouts) > 0 &&
-        all(c("week_number", "completed_at") %in% names(workouts))) {
-      done_or_skip <- vapply(seq_len(nrow(workouts)), function(i) {
-        ca <- workouts$completed_at[i]
-        is_done <- !is.null(ca) && !is.na(ca) && nchar(as.character(ca)) > 5
-        is_skip <- isTRUE(tryCatch(as.logical(workouts$is_skipped[i]), error = \(e) FALSE))
-        is_done || is_skip
-      }, logical(1))
-      unfinished <- suppressWarnings(as.integer(workouts$week_number[!done_or_skip]))
-      unfinished <- unfinished[!is.na(unfinished)]
-      if (length(unfinished) > 0) min(unfinished) else n_weeks
-    } else {
-      as.integer(floor(as.numeric(current_date - start) / 7)) + 1L
-    }
-  })
-  current_week <- max(1L, min(n_weeks, as.integer(current_week)))
-  
+  # Current week tracks PROGRESS, not the calendar (see program_current_week).
+  current_week <- program_current_week(program, workouts, current_date)
+  goal_label   <- GOALS[[as.character(program$goal %||% "")]]$label %||%
+                    tools::toTitleCase(gsub("_", " ", as.character(program$goal %||% "")))
+
   tagList(
     div(class = "ct-block-header",
         div(
           div(class = "ct-block-label",
-              paste("Block", program$block_number, "·",
-                    tools::toTitleCase(program$goal), "·",
-                    tools::toTitleCase(program$difficulty))),
+              paste("Block", program$block_number, "·", goal_label, "·",
+                    tools::toTitleCase(as.character(program$difficulty %||% "")))),
           div(style = "display:flex; align-items:center; gap:8px;",
               div(class = "ct-block-title", program$name),
               tags$button(
@@ -1066,9 +1164,12 @@ dashboard_page_ui <- function(program, workouts, current_date = Sys.Date()) {
                             tags$button("Skip",
                                         style="font-size:10px;color:#555;background:none;border:none;
                              cursor:pointer;padding:0;text-decoration:underline;",
+                                        # Only the id goes to JS — the label is
+                                        # looked up server-side, so a quote in a
+                                        # session name can't break the handler.
                                         onclick=sprintf(
-                                          "Shiny.setInputValue('skip_workout_prompt','%s|%s',{priority:'event'});event.stopPropagation();",
-                                          wo$id, wo$session_label)))
+                                          "Shiny.setInputValue('skip_workout_prompt','%s',{priority:'event'});event.stopPropagation();",
+                                          wo$id)))
                       else NULL
                   )
                 })

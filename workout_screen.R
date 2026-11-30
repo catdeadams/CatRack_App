@@ -5,96 +5,8 @@
 # Source this from global.R
 # ============================================================
 
-# ── TIMER JS ─────────────────────────────────────────────────
-rest_timer_js <- "
-// Use window globals so the timer state persists across Shiny re-renders.
-// var declarations reset to null each re-render, causing multiple orphan intervals
-// that all fire vibrate simultaneously when they expire.
-if (typeof window.catrackTimer     === 'undefined') window.catrackTimer     = null;
-if (typeof window.catrackSeconds   === 'undefined') window.catrackSeconds   = 0;
-if (typeof window.catrackTotal     === 'undefined') window.catrackTotal     = 0;
-if (typeof window.catrackLastTotal === 'undefined') window.catrackLastTotal = 0;
-
-function showTimerSection() {
-  var el = document.getElementById('rest-timer-section');
-  if (el) el.style.display = 'flex';
-}
-function hideTimerSection() {
-  var el = document.getElementById('rest-timer-section');
-  if (el) el.style.display = 'none';
-}
-function startRestTimer(seconds) {
-  clearInterval(window.catrackTimer);
-  window.catrackLastTotal = seconds;
-  window.catrackSeconds   = seconds;
-  window.catrackTotal     = seconds;
-  showTimerSection();
-  updateTimerDisplay();
-  window.catrackTimer = setInterval(function() {
-    window.catrackSeconds--;
-    updateTimerDisplay();
-    if (window.catrackSeconds <= 0) {
-      clearInterval(window.catrackTimer);
-      window.catrackTimer = null;
-      var bar  = document.getElementById('rest-timer-bar');
-      var disp = document.getElementById('rest-timer-display');
-      if (bar)  bar.style.width = '0%';
-      if (disp) { disp.innerText = 'Rest done!'; disp.style.color = '#1D9E75'; }
-      if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-      setTimeout(hideTimerSection, 3000);
-    }
-  }, 1000);
-}
-function restartTimer() {
-  if (window.catrackLastTotal > 0) startRestTimer(window.catrackLastTotal);
-}
-function updateTimerDisplay() {
-  var m   = Math.floor(window.catrackSeconds / 60);
-  var s   = window.catrackSeconds % 60;
-  var pct = window.catrackTotal > 0 ? Math.round(100 * window.catrackSeconds / window.catrackTotal) : 100;
-  var disp = document.getElementById('rest-timer-display');
-  var bar  = document.getElementById('rest-timer-bar');
-  if (disp) { disp.innerText = m + ':' + (s < 10 ? '0' : '') + s; disp.style.color = '#f0f0f0'; }
-  if (bar)  bar.style.width = pct + '%';
-}
-function stopTimer() {
-  clearInterval(window.catrackTimer);
-  window.catrackTimer = null;
-  hideTimerSection();
-}
-"
-
-# ── SESSION ELAPSED TIMER JS ─────────────────────────────────
-# Persists start time in localStorage keyed by workout ID so the
-# timer survives both Shiny re-renders AND full session reconnects.
-make_session_timer_js <- function(workout_id) {
-  sprintf("
-(function() {
-  var storageKey = 'catrack_ws_start_%s';
-  var stored = localStorage.getItem(storageKey);
-  var now = Date.now();
-  // Resume if stored start is < 6 hours old (same session)
-  if (stored && (now - parseInt(stored, 10)) < 6 * 3600 * 1000) {
-    window.catrackWsStart = parseInt(stored, 10);
-  } else {
-    window.catrackWsStart = now;
-    localStorage.setItem(storageKey, String(now));
-  }
-  if (window.catrackElapsedInterval) clearInterval(window.catrackElapsedInterval);
-  function updateElapsed() {
-    var el = document.getElementById('session-elapsed');
-    if (!el) return;
-    var elapsed = Math.floor((Date.now() - window.catrackWsStart) / 1000);
-    var m = Math.floor(elapsed / 60);
-    var s = elapsed %% 60;
-    el.innerText = m + ':' + (s < 10 ? '0' : '') + s;
-  }
-  window.catrackElapsedInterval = setInterval(updateElapsed, 1000);
-  updateElapsed();
-})();
-", workout_id)
-}
-
+# Rest-timer + session-clock JS live statically in ui.R (loaded once). They
+# used to be injected via tags$head on every re-render of this screen.
 
 # Count only real (non-NULL) set logs. rv$set_logs[[we_id]] is a sparse list
 # keyed by set_number, so length() overcounts when a set is skipped or logged
@@ -105,66 +17,75 @@ make_session_timer_js <- function(workout_id) {
   sum(!vapply(logs, is.null, logical(1)))
 }
 
-# ── EXERCISE HISTORY ─────────────────────────────────────────
-fetch_exercise_history <- function(exercise_id, user_id, token, n_sessions = 5) {
-  we_ids <- tryCatch(
-    sb_select("workout_exercises",
-              sprintf("?exercise_id=eq.%s&select=id&limit=1000", exercise_id),
-              token = token),
-    error = \(e) NULL)
-  if (is.null(we_ids) || nrow(we_ids) == 0) return(NULL)
-  id_list <- paste0("(", paste(we_ids$id, collapse = ","), ")")
-  logs <- tryCatch(
-    sb_select("workout_set_logs",
-              sprintf(paste0("?user_id=eq.%s&is_warmup=eq.false",
-                             "&workout_exercise_id=in.%s",
-                             "&select=weight_lbs,reps_completed,rpe_actual,notes,set_number,logged_at",
-                             "&order=logged_at.desc&limit=60"),
-                      user_id, id_list),
-              token = token),
-    error = \(e) NULL)
+# ── LOG FETCH (shared by history + last performance) ─────────
+# One request using a PostgREST embedded (inner-join) filter on the slot's
+# exercise_id. The old approach first fetched EVERY workout_exercises id for
+# the exercise (including future, unlogged weeks) and pasted them all into an
+# in.(...) URL that grew without bound. The embed also brings back the
+# workout id (for grouping by SESSION, not UTC date) and the week number (to
+# skip deload weeks when estimating strength).
+.fetch_exercise_logs <- function(exercise_ids, user_id, token, limit = 500L) {
+  ids <- unique(as.character(exercise_ids))
+  ids <- ids[!is.na(ids) & nchar(ids) > 0]
+  if (length(ids) == 0) return(NULL)
+  logs <- sb_select("workout_set_logs", sprintf(paste0(
+    "?user_id=eq.%s&is_warmup=eq.false",
+    "&select=id,workout_exercise_id,weight_lbs,reps_completed,rpe_actual,notes,",
+    "set_number,logged_at,",
+    "workout_exercises!inner(exercise_id,rep_range_low,set_type,workout_id,workouts(week_number))",
+    "&workout_exercises.exercise_id=in.(%s)",
+    "&order=logged_at.desc&limit=%d"),
+    user_id, paste(ids, collapse = ","), as.integer(limit)), token = token)
   if (is.null(logs) || nrow(logs) == 0) return(NULL)
-  logs$date  <- as.Date(as.POSIXct(logs$logged_at, tz = "UTC"))
-  logs$wt    <- as.numeric(logs$weight_lbs)
-  logs$reps  <- as.integer(logs$reps_completed)
-  logs$rpe   <- as.numeric(logs$rpe_actual)
-  logs$sn    <- suppressWarnings(as.integer(logs$set_number))
-  logs$note  <- vapply(seq_len(nrow(logs)), function(k) {
-    n <- trimws(as.character(logs$notes[k] %||% ""))
-    if (n %in% c("", "NA", "NULL", "{}", "[]", "null")) "" else n
-  }, character(1))
-  # Return ONE ROW PER SET (not just the best set) for the last n_sessions,
-  # so the history panel can show each set's weight × reps × RPE next to that
-  # set's note. head() over unique dates avoids NA-padding sparse history.
-  dates <- head(unique(logs$date[order(logs$date, decreasing = TRUE)]), n_sessions)
-  do.call(rbind, lapply(dates, function(d) {
-    day <- logs[logs$date == d, ]
-    day <- day[order(replace(day$sn, is.na(day$sn), .Machine$integer.max)), ]
-    data.frame(date = d, set_number = day$sn, wt = day$wt, reps = day$reps,
-               rpe = day$rpe, note = day$note, stringsAsFactors = FALSE)
-  }))
+  .flatten_log_embed(logs)
 }
 
-# ── LAST PERFORMANCE (multi-row for rep-matched pre-fill) ────
-# Returns up to 15 recent working set logs so the renderer can
-# pick the most recent one whose reps match the current target.
-fetch_last_performance <- function(exercise_id, user_id, token) {
-  we_ids <- tryCatch(
-    sb_select("workout_exercises",
-              sprintf("?exercise_id=eq.%s&select=id&limit=1000", exercise_id),
-              token = token),
-    error = \(e) NULL)
-  if (is.null(we_ids) || nrow(we_ids) == 0) return(NULL)
-  id_list <- paste0("(", paste(we_ids$id, collapse = ","), ")")
-  tryCatch(
-    sb_select("workout_set_logs",
-              sprintf(paste0("?user_id=eq.%s&is_warmup=eq.false",
-                             "&workout_exercise_id=in.%s",
-                             "&select=weight_lbs,reps_completed,rpe_actual,logged_at",
-                             "&order=logged_at.desc&limit=15"),
-                      user_id, id_list),
-              token = token),
-    error = \(e) NULL)
+# Flatten the nested workout_exercises(...) embed into h_* columns.
+.flatten_log_embed <- function(logs) {
+  n  <- nrow(logs)
+  we <- logs$workout_exercises
+  col <- function(df, nm) {
+    if (is.data.frame(df) && nm %in% names(df)) df[[nm]] else rep(NA, n)
+  }
+  logs$h_eid        <- as.character(col(we, "exercise_id"))
+  logs$h_rl         <- suppressWarnings(as.integer(col(we, "rep_range_low")))
+  logs$h_set_type   <- as.character(col(we, "set_type"))
+  logs$h_workout_id <- as.character(col(we, "workout_id"))
+  wk <- if (is.data.frame(we) && is.data.frame(we$workouts)) col(we$workouts, "week_number")
+        else rep(NA, n)
+  logs$h_week <- suppressWarnings(as.integer(wk))
+  logs$workout_exercises <- NULL
+  logs
+}
+
+.clean_note <- function(x) {
+  n <- trimws(as.character(x %||% ""))
+  if (n %in% c("", "NA", "NULL", "{}", "[]", "null")) "" else n
+}
+
+# ── EXERCISE HISTORY ─────────────────────────────────────────
+# One row PER SET for the last n_sessions sessions, grouped by WORKOUT (the old
+# UTC-date grouping split evening sessions across two days).
+fetch_exercise_history <- function(exercise_id, user_id, token, n_sessions = 5) {
+  logs <- tryCatch(.fetch_exercise_logs(exercise_id, user_id, token, limit = 120L),
+                   error = \(e) NULL)
+  if (is.null(logs) || nrow(logs) == 0) return(NULL)
+  logs$date    <- local_date(logs$logged_at)
+  logs$session <- ifelse(is.na(logs$h_workout_id), as.character(logs$date), logs$h_workout_id)
+  sessions <- head(unique(logs$session), n_sessions)      # newest first
+  do.call(rbind, lapply(sessions, function(sid) {
+    day <- logs[logs$session == sid, ]
+    sn  <- suppressWarnings(as.integer(day$set_number))
+    day <- day[order(replace(sn, is.na(sn), .Machine$integer.max)), ]
+    data.frame(session    = sid,
+               date       = min(day$date, na.rm = TRUE),
+               set_number = suppressWarnings(as.integer(day$set_number)),
+               wt         = suppressWarnings(as.numeric(day$weight_lbs)),
+               reps       = suppressWarnings(as.integer(day$reps_completed)),
+               rpe        = suppressWarnings(as.numeric(day$rpe_actual)),
+               note       = vapply(day$notes, .clean_note, character(1), USE.NAMES = FALSE),
+               stringsAsFactors = FALSE)
+  }))
 }
 
 # ── VARIANT-AWARE LAST PERFORMANCE ──────────────────────────
@@ -174,49 +95,26 @@ fetch_last_performance <- function(exercise_id, user_id, token) {
 # the heavy slot show the back-off's numbers (and vice versa). This matches
 # each active slot to its OWN history by (exercise_id, rep_range_low), so the
 # heavy slot pre-fills from the previous heavy, the back-off from the back-off.
+# Deload-week sets (~60% load, far from failure) are skipped unless today is a
+# deload too — they made the first week of Blocks B and C suggest ~40% too light.
 # Returns a list keyed by the *current* workout_exercise id (we$id), each a
 # data.frame of recent working sets (newest first) for that variant.
-fetch_variant_last_perf <- function(active_we, user_id, token) {
-  ex_ids <- unique(active_we$exercise_id)
-  ex_ids <- ex_ids[!is.na(ex_ids)]
-  if (length(ex_ids) == 0) return(list())
-  eid_list <- paste0("(", paste(ex_ids, collapse = ","), ")")
-
-  # Every slot (this week + all prior weeks) for these exercises + its rep range
-  slots <- tryCatch(
-    sb_select("workout_exercises",
-              sprintf("?exercise_id=in.%s&select=id,exercise_id,rep_range_low", eid_list),
-              token = token),
-    error = \(e) NULL)
-  if (is.null(slots) || nrow(slots) == 0) return(list())
-
-  cur_ids <- active_we$id
-  prior   <- slots[!(slots$id %in% cur_ids), ]
-  if (nrow(prior) == 0) return(list())
-  we_list <- paste0("(", paste(prior$id, collapse = ","), ")")
-
-  logs <- tryCatch(
-    sb_select("workout_set_logs",
-              sprintf(paste0("?user_id=eq.%s&is_warmup=eq.false&workout_exercise_id=in.%s",
-                             "&select=workout_exercise_id,weight_lbs,reps_completed,rpe_actual,logged_at",
-                             "&order=logged_at.desc&limit=500"),
-                      user_id, we_list),
-              token = token),
-    error = \(e) NULL)
+fetch_variant_last_perf <- function(active_we, user_id, token, current_week = NA) {
+  if (is.null(active_we) || nrow(active_we) == 0) return(list())
+  logs <- tryCatch(.fetch_exercise_logs(active_we$exercise_id, user_id, token, 500L),
+                   error = \(e) NULL)
   if (is.null(logs) || nrow(logs) == 0) return(list())
-
-  # Tag each log with the exercise_id + rep range of the slot it belongs to
-  slot_eid <- setNames(prior$exercise_id, prior$id)
-  slot_rl  <- setNames(suppressWarnings(as.integer(prior$rep_range_low)), prior$id)
-  logs$h_eid <- slot_eid[as.character(logs$workout_exercise_id)]
-  logs$h_rl  <- slot_rl [as.character(logs$workout_exercise_id)]
+  logs <- logs[!(logs$workout_exercise_id %in% active_we$id), , drop = FALSE]
+  if (!isTRUE(is_deload_week(current_week)))
+    logs <- logs[!is_deload_week(logs$h_week), , drop = FALSE]
+  if (nrow(logs) == 0) return(list())
 
   cols <- c("weight_lbs", "reps_completed", "rpe_actual", "logged_at")
   out  <- list()
   for (j in seq_len(nrow(active_we))) {
-    we_row <- active_we[j, ]
-    eid    <- we_row$exercise_id
-    rl     <- suppressWarnings(as.integer(we_row$rep_range_low))
+    we_row  <- active_we[j, ]
+    eid     <- as.character(we_row$exercise_id)
+    rl      <- suppressWarnings(as.integer(we_row$rep_range_low))
     same_ex <- which(!is.na(logs$h_eid) & logs$h_eid == eid)
     if (length(same_ex) == 0) next
     # Prefer the same rep-range variant; fall back to any prior set of this lift
@@ -228,47 +126,48 @@ fetch_variant_last_perf <- function(active_we, user_id, token) {
 }
 
 # ── SUGGESTED WEIGHT (Nippard-style intensity-from-RIR scaling) ──
-# Given last logged performance, estimate 1RM (Epley/Brzycki blend)
-# and scale it to the current block's RIR + the rep range midpoint.
-# The lifter is free to override — this is a suggestion, not a
-# prescription. Returns NA if there's no last-performance data.
+# Given last logged performance, estimate 1RM (Epley/Brzycki blend) and scale
+# it to the current week's RIR + the rep-range midpoint. The lifter is free to
+# override — this is a suggestion, not a prescription. NA if there's no data or
+# the set type isn't rep-based (carries / holds log seconds; plyos are power).
+#
+# e1RM is RIR-ADJUSTED: Epley/Brzycki assume a set to failure, so a set logged
+# at RPE 7 (3 in reserve) counts as reps + 3. Without this, every set logged
+# short of failure under-estimated strength and the suggestion lagged behind.
 #
 # Math: %1RM ≈ 1 / (1 + (target_reps + RIR) / 30)   [Epley inverse]
 #       suggested = e1RM × %1RM, rounded to 2.5 lb plate increments
-suggest_weight <- function(last_log, target_reps, week_number) {
+suggest_weight <- function(last_log, target_reps, week_number, set_type = "working") {
   if (is.null(last_log)) return(NA_real_)
-  w <- tryCatch(as.numeric(last_log$weight_lbs),    error = \(e) NA_real_)
-  r <- tryCatch(as.integer(last_log$reps_completed), error = \(e) NA_integer_)
-  if (is.na(w) || is.na(r) || w <= 0 || r <= 0) return(NA_real_)
+  if (!isTRUE(is_rep_based(set_type))) return(NA_real_)
+  w <- suppressWarnings(as.numeric(last_log$weight_lbs[1]))
+  r <- suppressWarnings(as.integer(last_log$reps_completed[1]))
+  if (length(w) == 0 || length(r) == 0 || is.na(w) || is.na(r) || w <= 0 || r <= 0)
+    return(NA_real_)
+  rpe <- suppressWarnings(as.numeric(last_log$rpe_actual[1]))
+  rir_logged <- if (length(rpe) == 1 && !is.na(rpe) && rpe >= 5 && rpe <= 10)
+                  min(4, 10 - rpe) else 0
 
   # estimate_1rm() lives in progress_screen.R — sourced before runtime
-  e1rm <- tryCatch(estimate_1rm(w, r), error = \(e) NA_real_)
+  e1rm <- tryCatch(estimate_1rm(w, r + rir_logged), error = \(e) NA_real_)
   if (is.null(e1rm) || is.na(e1rm) || e1rm <= 0) return(NA_real_)
 
-  # Resolve the *effective* RIR for this exact week — block target PLUS the
-  # week-in-block modifier (base -> build -> peak -> deload). resolve_rir()
-  # lives in program_generation.R (sourced first). Previously we read only
-  # the block target, so the suggested load stayed flat for weeks 1-3 of a
-  # block even though the plan calls for progressive overload.
-  wk    <- suppressWarnings(as.integer(week_number))
-  block <- tryCatch(c("A","B","C")[ceiling(wk / 4)], error = \(e) "B")
-  wib   <- tryCatch(((wk - 1L) %% 4L) + 1L,           error = \(e) 2L)
-  rir   <- tryCatch(resolve_rir(block, wib),          error = \(e) NA_real_)
-  if (is.null(rir) || is.na(rir))
-    rir <- tryCatch(BLOCK_PROFILES[[block]]$rir_target %||% 2.0, error = \(e) 2.0)
+  # Effective RIR for this exact week — block target PLUS the week-in-block
+  # modifier (base -> build -> peak). resolve_rir() lives in
+  # program_generation.R (sourced first).
+  wk     <- suppressWarnings(as.integer(week_number))
+  if (length(wk) == 0 || is.na(wk)) wk <- 2L
+  block  <- c("A","B","C")[min(3L, max(1L, ceiling(wk / 4)))]
+  wib    <- ((wk - 1L) %% 4L) + 1L
+  deload <- wib == 4L
+  # Deload: compute at the block's normal RIR and take ~40% off, so the number
+  # matches the deload banner (the +2 RIR modifier alone only lightens ~5%).
+  rir <- if (deload) (BLOCK_PROFILES[[block]]$rir_target %||% 2.0)
+         else tryCatch(resolve_rir(block, wib), error = \(e) 2.0)
 
-  # Deload week (week-in-block 4): the +2 RIR modifier only lightens the load
-  # ~5%, but the deload banner + methodology call for ~40% lighter at the same
-  # reps. So compute at the block's normal RIR and apply an explicit 0.6
-  # factor, so the suggestion actually matches the coaching.
-  deload <- isTRUE(wib == 4L)
-  if (deload) rir <- tryCatch(BLOCK_PROFILES[[block]]$rir_target %||% 2.0, error = \(e) 2.0)
-
-  effort_reps <- as.numeric(target_reps) + as.numeric(rir)
-  pct_1rm     <- 1 / (1 + effort_reps / 30)
-  wt          <- e1rm * pct_1rm
+  pct_1rm <- 1 / (1 + (as.numeric(target_reps) + as.numeric(rir)) / 30)
+  wt      <- e1rm * pct_1rm
   if (deload) wt <- wt * 0.6
-
   round(wt / 2.5) * 2.5
 }
 
@@ -324,12 +223,18 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
   # Block accent colors (cycle through these)
   BLOCK_COLORS <- c("#1D9E75", "#2979FF", "#9C27B0", "#FF7043", "#FF9800", "#00ACC1")
 
+  wo_id <- tryCatch(as.character(wo$id[1]), error = \(e) "unknown")
+  rpe_lbl <- function(x) {
+    v <- suppressWarnings(as.numeric(x))
+    if (length(v) == 0 || is.na(v)) "—" else as.character(v)
+  }
+
   tagList(
-    tags$head(
-      tags$script(HTML(rest_timer_js)),
-      tags$script(HTML(make_session_timer_js(
-        tryCatch(as.character(wo$id[1]), error = \(e) "unknown"))))
-    ),
+    # Session clock (function defined once in ui.R). A body <script> is
+    # replaced with the DOM on each re-render instead of piling up in <head>.
+    if (!is_review && .is_uuid(wo_id))
+      tags$script(HTML(sprintf(
+        "if(window.ctStartSessionTimer)ctStartSessionTimer('%s');", wo_id))),
 
     # ── Top nav row ───────────────────────────────────────────
     div(style = paste0(
@@ -399,36 +304,6 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
           )
       ),
 
-    # ── Rest timer bar (floating, hidden until a set is logged) ──
-    div(id    = "rest-timer-section",
-        style = paste0("background:#111; border:1px solid #1D9E75; border-radius:12px;",
-                       "padding:12px 16px; margin-bottom:12px;",
-                       "display:none; align-items:center; gap:12px;"),
-        div(style = "font-size:13px; color:#1D9E75;", "▶"),
-        div(style = "flex:1;",
-            div(id    = "rest-timer-display",
-                style = paste0("font-size:24px; font-weight:700; color:#f0f0f0;",
-                               "font-variant-numeric:tabular-nums; line-height:1;"),
-                ""),
-            div(style = "background:#222; border-radius:3px; height:3px; margin-top:6px;",
-                div(id    = "rest-timer-bar",
-                    style = paste0("height:100%; background:#1D9E75; border-radius:3px;",
-                                   "width:100%; transition:width 1s linear;")))
-        ),
-        div(style = "display:flex; gap:6px;",
-            tags$button("⟳",
-                        style = paste0("background:#1a2a1f; border:1px solid #0F6E56;",
-                                       "border-radius:8px; padding:6px 9px; font-size:15px;",
-                                       "color:#1D9E75; cursor:pointer; line-height:1;"),
-                        onclick = "restartTimer()"),
-            tags$button("Skip",
-                        style = paste0("background:#1e1e1e; border:none; border-radius:8px;",
-                                       "padding:6px 10px; font-size:11px; color:#888;",
-                                       "cursor:pointer; white-space:nowrap;"),
-                        onclick = "stopTimer()")
-        )
-    ),
-
     # ── Exercise blocks ───────────────────────────────────────
     lapply(seq_along(group_order), function(g_idx) {
       key         <- group_order[[g_idx]]
@@ -494,6 +369,9 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
           lapply(seq_along(row_indices), function(ex_in_block) {
             i        <- row_indices[ex_in_block]
             we       <- exercises[i, ]
+            # Carries / isometric holds log SECONDS in the reps field.
+            rep_unit <- if (isTRUE(as.character(we$set_type) %in% c("carry", "isometric")))
+                          " sec" else " reps"
             ex_info  <- tryCatch(we$exercises, error = \(e) NULL)
             ex_name  <- if (!is.null(ex_info) && !is.null(ex_info$name))
               ex_info$name else paste("Exercise", i)
@@ -599,8 +477,8 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                                      tools::toTitleCase(gsub("_", " ", ex_cat)))
                           ),
                           div(style = "font-size:11px; color:#888; margin-top:4px;",
-                              paste0(we$rep_range_low, "–", we$rep_range_high, " reps · RPE ",
-                                     we$rpe_target))
+                              paste0(we$rep_range_low, "–", we$rep_range_high, rep_unit,
+                                     " · RPE ", rpe_lbl(we$rpe_target)))
                       ),
 
                       # Action buttons (stacked)
@@ -638,7 +516,7 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                   {
                     target_reps_mid <- (we$rep_range_low + we$rep_range_high) / 2
                     suggested_wt    <- if (!is.null(last))
-                      suggest_weight(last, target_reps_mid, wo$week_number)
+                      suggest_weight(last, target_reps_mid, wo$week_number, we$set_type)
                       else NA_real_
                     if (!is.null(last)) {
                       tagList(
@@ -648,7 +526,7 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                                      paste0(last$weight_lbs, " lbs × ")
                                    else "BW × ",
                                    if ("reps_completed" %in% names(last)) last$reps_completed else "?",
-                                   " reps",
+                                   rep_unit,
                                    if ("rpe_actual" %in% names(last) && !is.na(last$rpe_actual))
                                      paste0(" @ RPE ", last$rpe_actual) else "")),
                         if (!is.na(suggested_wt) && suggested_wt > 0)
@@ -759,7 +637,7 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                           # First set with no current data: use Nippard-style
                           # suggestion derived from e1RM × block RIR target.
                           tr_mid <- (we$rep_range_low + we$rep_range_high) / 2
-                          sugg   <- suggest_weight(last, tr_mid, wo$week_number)
+                          sugg   <- suggest_weight(last, tr_mid, wo$week_number, we$set_type)
                           if (!is.na(sugg) && sugg > 0) sugg else last$weight_lbs
                         }
                         else NA
@@ -850,7 +728,7 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                             type        = "number",
                             id          = paste0("rpe_", set_key),
                             value       = if (!is.na(def_rpe %||% NA)) as.integer(def_rpe) else "",
-                            placeholder = as.character(as.integer(we$rpe_target)),
+                            placeholder = if (rpe_lbl(we$rpe_target) == "—") "RPE" else as.character(round(as.numeric(we$rpe_target))),
                             min = "0", max = "10", step = "1",
                             style = paste0(
                               "background:", input_bg, ";",
@@ -963,17 +841,18 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                                 "font-size:11px; color:#888; cursor:pointer; padding:3px 0;",
                                 "list-style:none; -webkit-user-select:none; user-select:none;"),
                               "History"),
-                            # hist is one row PER SET; group by session (date)
+                            # hist is one row PER SET; group by session (workout)
                             # and show every set's weight × reps × RPE with its
                             # own note beside it.
                             div(style = "margin-top:6px; display:flex; flex-direction:column; gap:6px;",
-                                lapply(unique(hist$date), function(dt) {
-                                  sets <- hist[hist$date == dt, ]
+                                lapply(unique(hist$session %||% hist$date), function(sid) {
+                                  sets <- if ("session" %in% names(hist))
+                                            hist[hist$session == sid, ] else hist[hist$date == sid, ]
                                   div(style = paste0(
                                         "padding:6px 8px; background:#0d0d0d; border-radius:6px;",
                                         "font-size:11px;"),
                                       div(style = "color:#888; font-weight:600; margin-bottom:3px;",
-                                          format(dt, "%b %d")),
+                                          format(sets$date[1], "%b %d")),
                                       div(style = "display:flex; flex-direction:column; gap:2px;",
                                           lapply(seq_len(nrow(sets)), function(k) {
                                             r <- sets[k, ]
@@ -984,7 +863,7 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                                                        if (!is.na(r$set_number)) paste0("Set ", r$set_number) else "Set"),
                                                   span(style = "color:#cfcfcf;",
                                                        paste0(if (!is.na(r$wt)) paste0(r$wt, " lbs") else "BW",
-                                                              " × ", if (!is.na(r$reps)) r$reps else "—", " reps",
+                                                              " × ", if (!is.na(r$reps)) r$reps else "—", rep_unit,
                                                               if (!is.na(r$rpe)) paste0("  ·  RPE ", r$rpe) else ""))),
                                               if (has_note)
                                                 div(style = "color:#5DCAA5; font-style:italic; font-size:10px; margin-top:1px;",
@@ -1008,6 +887,10 @@ workout_screen_ui <- function(workout, exercises, last_perf_map,
                               "Shiny.setInputValue('load_exercise_history','%s',{priority:'event'})",
                               we$exercise_id))
                       )
+                    } else {
+                      # Loaded, but this exercise has never been logged.
+                      div(style = "margin-top:8px; font-size:11px; color:#555;",
+                          "No history yet — this is your first time logging it.")
                     }
                   }
 
@@ -1367,7 +1250,7 @@ workout_preview_ui <- function(workout, exercises) {
                   div(style = "font-size:11px; color:#5DCAA5; margin-top:4px;",
                       paste0(we$prescribed_sets, " × ",
                              we$rep_range_low, "–", we$rep_range_high, " reps",
-                             "  ·  RPE ", we$rpe_target,
+                             "  ·  RPE ", if (is.na(suppressWarnings(as.numeric(we$rpe_target)))) "—" else we$rpe_target,
                              "  ·  Rest ",
                              if (we$rest_seconds >= 60)
                                paste0(round(we$rest_seconds / 60, 1), " min")
@@ -1403,6 +1286,144 @@ workout_preview_ui <- function(workout, exercises) {
 }
 
 # ── WORKOUT SERVER LOGIC ─────────────────────────────────────
+
+# A workout's exercises with the exercise row embedded (open, swap, preview).
+.load_workout_exercises <- function(workout_id, token) {
+  sb_select("workout_exercises",
+    sprintf("?workout_id=eq.%s&select=*,exercises(*)&order=exercise_order", workout_id),
+    token = token)
+}
+
+# DB set-log rows -> the sparse rv$set_logs structure (we_id -> [[set_n]]).
+.build_set_logs <- function(existing) {
+  logs <- list()
+  if (is.null(existing) || safe_nrow(existing) == 0) return(logs)
+  for (i in seq_len(nrow(existing))) {
+    row   <- existing[i, ]
+    we_id <- as.character(row$workout_exercise_id)
+    set_n <- suppressWarnings(as.integer(row$set_number))
+    if (is.na(set_n) || set_n < 1L) next
+    if (is.null(logs[[we_id]])) logs[[we_id]] <- list()
+    logs[[we_id]][[set_n]] <- list(
+      id             = row$id,
+      weight_lbs     = row$weight_lbs,
+      reps_completed = row$reps_completed,
+      rpe_actual     = row$rpe_actual,
+      notes          = row$notes,
+      set_number     = set_n
+    )
+  }
+  logs
+}
+
+# Exercise name from a workout_exercises row with an embedded exercises(*).
+# The to-one embed arrives as a nested data.frame, so the old
+# `we_row$exercises[[1]]$name` indexed the first COLUMN (not the row) and
+# errored — which silently skipped PR detection.
+.we_exercise_name <- function(we_row) {
+  tryCatch({
+    e <- we_row$exercises
+    nm <- if (is.data.frame(e)) e$name[1] else e[[1]]$name
+    nm <- as.character(nm)
+    if (length(nm) == 0 || is.na(nm) || nchar(nm) == 0) NA_character_ else nm
+  }, error = \(e) NA_character_)
+}
+
+# Keep tracking sensible when a swap crosses exercise "types": a carry logs
+# time/steps, an isometric hold logs seconds, everything else logs reps. Adjust
+# set_type (and the rep field for time-based work) to match the NEW exercise;
+# keep the slot's prescription for ordinary swaps.
+swap_patch_for <- function(nx, orig_set_type) {
+  patch <- list()
+  if (is.null(nx) || safe_nrow(nx) == 0) return(patch)
+  nm   <- tolower(as.character(nx$name[1] %||% ""))
+  cat_ <- tolower(as.character(nx$category[1] %||% ""))
+  pat  <- tolower(as.character(nx$movement_pattern[1] %||% ""))
+  orig <- as.character(orig_set_type %||% "working")
+  if (grepl("carry", nm) || pat == "locomotion") {
+    patch$set_type <- "carry"; patch$rep_range_low <- 20L; patch$rep_range_high <- 40L
+  } else if (cat_ == "isometric") {
+    patch$set_type       <- "isometric"
+    patch$rep_range_low  <- as.integer(nx$default_rep_range_low[1]  %||% 20L)
+    patch$rep_range_high <- as.integer(nx$default_rep_range_high[1] %||% 45L)
+  } else if (cat_ == "plyometric") {
+    patch$set_type <- "plyometric"
+  } else if (orig %in% NON_REP_SET_TYPES) {
+    # Swapping a time/power slot back to an ordinary lift -> log reps again.
+    patch$set_type       <- "working"
+    patch$rep_range_low  <- as.integer(nx$default_rep_range_low[1]  %||% 8L)
+    patch$rep_range_high <- as.integer(nx$default_rep_range_high[1] %||% 12L)
+  }
+  patch
+}
+
+# "Rest of block" swap. Replaces old_ex_id with new_ex_id in this program's
+# NOT-YET-COMPLETED sessions from from_week to the END OF THE CURRENT BLOCK.
+#  * The old version ran to week 12 (the rest of the PROGRAM), wrote rows one
+#    at a time with the service key, skipped the set-type fix, and left no
+#    exercise_swaps audit rows — which is why the 2026-09 DB Fly damage could
+#    not be undone.
+#  * Uses the USER token, so RLS caps any mistake to this user's own rows, one
+#    scoped PATCH, a sanity cap, and an audit row per changed slot.
+apply_block_swap <- function(program_id, user_id, token, from_week,
+                             old_ex_id, new_ex_id, patch_extra = list(),
+                             skip_we_id = NULL) {
+  if (!.is_uuid(program_id) || !.is_uuid(old_ex_id) || !.is_uuid(new_ex_id) ||
+      identical(old_ex_id, new_ex_id)) return(0L)
+  fw <- suppressWarnings(as.integer(from_week))
+  if (is.na(fw) || fw < 1L || fw > 12L) return(0L)
+  bb <- block_bounds(fw)
+  wks <- sb_select("workouts",
+    sprintf("?program_id=eq.%s&week_number=gte.%d&week_number=lte.%d&completed_at=is.null&select=id",
+            program_id, fw, bb[2]), token = token)
+  if (safe_nrow(wks) == 0) return(0L)
+  wes <- sb_select("workout_exercises",
+    sprintf("?workout_id=in.(%s)&exercise_id=eq.%s&select=id",
+            paste(wks$id, collapse = ","), old_ex_id), token = token)
+  if (safe_nrow(wes) == 0) return(0L)
+  ids <- setdiff(as.character(wes$id), as.character(skip_we_id %||% ""))
+  ids <- ids[vapply(ids, .is_uuid, logical(1))]
+  if (length(ids) == 0) return(0L)
+  # One exercise across the rest of a 4-week block is a dozen rows at most.
+  if (length(ids) > 40L) {
+    warning(sprintf("apply_block_swap: refusing %d rows (sanity cap)", length(ids)))
+    return(0L)
+  }
+  r <- sb_update("workout_exercises", sprintf("?id=in.(%s)", paste(ids, collapse = ",")),
+                 c(list(exercise_id = new_ex_id, is_swapped = TRUE), patch_extra),
+                 token = token)
+  if (!sb_ok(r)) return(0L)
+  tryCatch(
+    sb_insert("exercise_swaps",
+              data.frame(user_id = user_id, workout_exercise_id = ids,
+                         original_exercise_id = old_ex_id,
+                         replacement_exercise_id = new_ex_id, scope = "block",
+                         stringsAsFactors = FALSE),
+              token = token),
+    error = \(e) message("swap audit insert failed: ", conditionMessage(e)))
+  length(ids)
+}
+
+# Save a PR. personal_records is keyed by (user, exercise name), but a PostgREST
+# upsert without on_conflict merges on the PRIMARY KEY only — so update the
+# existing row by name first, and insert only if there wasn't one.
+.save_pr <- function(user_id, ex_name, ex_id, w, r, token) {
+  vals <- list(exercise_id = ex_id, max_weight_lbs = w,
+               reps_at_max_weight = as.integer(r), last_logged_at = utc_now())
+  filt <- sprintf("?user_id=eq.%s&exercise_name=eq.%s", user_id,
+                  utils::URLencode(ex_name, reserved = TRUE))
+  upd <- tryCatch(sb_update("personal_records", filt, vals, token = token),
+                  error = \(e) NULL)
+  if (sb_ok(upd)) {
+    body <- tryCatch(trimws(resp_body_string(upd)), error = \(e) "[]")
+    if (!identical(body, "[]") && nchar(body) > 2) return(TRUE)
+  }
+  sb_ok(tryCatch(
+    sb_insert("personal_records",
+              c(list(user_id = user_id, exercise_name = ex_name), vals), token = token),
+    error = \(e) NULL))
+}
+
 setup_workout_server <- function(input, output, session, rv) {
 
   # ── Preview an upcoming workout ─────────────────────────────
@@ -1415,9 +1436,7 @@ setup_workout_server <- function(input, output, session, rv) {
       data <- tryCatch({
         wo <- sb_select("workouts",
           sprintf("?id=eq.%s", rv$preview_workout_id), token = rv$token)
-        we <- sb_select("workout_exercises",
-          sprintf("?workout_id=eq.%s&select=*,exercises(*)&order=exercise_order",
-                  rv$preview_workout_id), token = rv$token)
+        we <- .load_workout_exercises(rv$preview_workout_id, rv$token)
         list(workout = wo, exercises = we)
       }, error = \(e) { message("Preview load error: ", e$message); NULL })
 
@@ -1437,87 +1456,64 @@ setup_workout_server <- function(input, output, session, rv) {
     rv$nav_tab <- "dashboard"
   })
 
-  # ── Start session from preview ──────────────────────────────
-  # Clears preview state, then immediately runs the open_workout logic.
-  # Done inline (rather than re-firing open_workout) to keep it synchronous.
+  # ── Start (or re-open) a session ────────────────────────────
+  # Every entry point (preview "Start", dashboard "Edit", reconnect restore)
+  # comes through here. Already-logged sets are reloaded from the DB.
   observeEvent(input$start_from_preview, {
     wid <- input$start_from_preview
-    if (is.null(wid) || nchar(wid) == 0) return()
+    if (!.is_uuid(wid)) return()
 
     rv$preview_workout_id <- NULL
     rv$preview_workout    <- NULL
     rv$preview_exercises  <- NULL
 
-    rv$active_workout_id <- wid
-    rv$page    <- "workout"
-    rv$nav_tab <- "log"
-    session$sendCustomMessage("reset_session_timer", list())
-    rv$session_start_time <- Sys.time()
-
-    withProgress(message = "Loading session...", value = 0.5, {
-      data <- tryCatch({
-        wo <- sb_select("workouts",
-          sprintf("?id=eq.%s", wid), token = rv$token)
-        we <- sb_select("workout_exercises",
-          sprintf("?workout_id=eq.%s&select=*,exercises(*)&order=exercise_order",
-                  wid), token = rv$token)
-        list(workout = wo, exercises = we)
-      }, error = \(e) { message("Start session load error: ", e$message); NULL })
-
-      if (!is.null(data)) {
-        rv$active_workout   <- data$workout
-        rv$active_exercises <- data$exercises
-        rv$last_perf_map    <- list()
-        if (!is.null(data$exercises) && nrow(data$exercises) > 0) {
-          rv$last_perf_map <- tryCatch(
-            fetch_variant_last_perf(data$exercises, rv$user_id, rv$token),
-            error = \(e) list())
-        }
-      }
-
-      rv$set_logs <- list()
-      if (!is.null(data) && !is.null(data$exercises) && nrow(data$exercises) > 0) {
-        we_ids <- paste(data$exercises$id, collapse = ",")
-        existing <- tryCatch(
+    data <- withProgress(message = "Loading session...", value = 0.5, {
+      tryCatch({
+        wo <- sb_select("workouts", sprintf("?id=eq.%s", wid), token = rv$token)
+        we <- .load_workout_exercises(wid, rv$token)
+        existing <- if (safe_nrow(we) > 0)
           sb_select("workout_set_logs",
             sprintf("?user_id=eq.%s&workout_exercise_id=in.(%s)&order=set_number",
-                    rv$user_id, we_ids),
-            token = rv$token),
-          error = \(e) NULL)
-        if (!is.null(existing) && nrow(existing) > 0) {
-          for (i in seq_len(nrow(existing))) {
-            row   <- existing[i, ]
-            we_id <- row$workout_exercise_id
-            set_n <- as.integer(row$set_number)
-            if (is.null(rv$set_logs[[we_id]])) rv$set_logs[[we_id]] <- list()
-            rv$set_logs[[we_id]][[set_n]] <- list(
-              id             = row$id,
-              weight_lbs     = row$weight_lbs,
-              reps_completed = row$reps_completed,
-              rpe_actual     = row$rpe_actual,
-              notes          = row$notes,
-              set_number     = set_n
-            )
-          }
-        }
-      }
-
-      rv$swap_we_id       <- NULL
-      rv$swap_ex_id       <- NULL
-      rv$swap_suggestions <- NULL
+                    rv$user_id, paste(we$id, collapse = ",")),
+            token = rv$token)
+        else NULL
+        lp <- if (safe_nrow(we) > 0)
+          fetch_variant_last_perf(we, rv$user_id, rv$token,
+                                  current_week = wo$week_number[1] %||% NA)
+        else list()
+        list(workout = wo, exercises = we, logs = .build_set_logs(existing), last_perf = lp)
+      }, error = \(e) { message("Start session load error: ", e$message); NULL })
     })
-  })
 
-  # Note: there's no standalone open_workout observer anymore — every
-  # entry point goes through open_preview → start_from_preview, which
-  # handles all the load logic above. If a future caller needs to skip
-  # the preview, add an observer here that delegates to the same load.
+    if (is.null(data) || safe_nrow(data$workout) == 0) {
+      showNotification("Couldn't load that session — check your connection and try again.",
+                       type = "error", duration = 5)
+      rv$active_workout_id <- NULL
+      rv$page    <- "dashboard"
+      rv$nav_tab <- "dashboard"
+      return()
+    }
+
+    rv$active_workout_id  <- wid
+    rv$active_workout     <- data$workout
+    rv$active_exercises   <- data$exercises
+    rv$last_perf_map      <- data$last_perf %||% list()
+    rv$set_logs           <- data$logs          # assigned once, not per row
+    rv$exercise_history   <- list()             # history is re-fetched fresh
+    rv$swap_we_id         <- NULL
+    rv$swap_ex_id         <- NULL
+    rv$swap_suggestions   <- NULL
+    rv$session_start_time <- Sys.time()
+    rv$page    <- "workout"
+    rv$nav_tab <- "dashboard"
+  })
 
   # ── Close workout ────────────────────────────────────────────
   observeEvent(input$close_workout, {
     if (!is.null(rv$active_workout_id))
       session$sendCustomMessage("clear_ws_start",
         list(workout_id = rv$active_workout_id))
+    session$sendCustomMessage("stop_rest_timer", list())
     rv$page    <- "dashboard"
     rv$nav_tab <- "dashboard"
     rv$active_workout_id <- NULL
@@ -1531,7 +1527,8 @@ setup_workout_server <- function(input, output, session, rv) {
     parts <- strsplit(input$edit_set, "\\|")[[1]]
     if (length(parts) < 2) return()
     we_id   <- parts[1]
-    set_num <- as.integer(parts[2])
+    set_num <- suppressWarnings(as.integer(parts[2]))
+    if (is.na(set_num)) return()
     current <- rv$set_logs[[we_id]] %||% list()
     if (length(current) >= set_num && !is.null(current[[set_num]])) {
       current[[set_num]]$editing <- TRUE
@@ -1546,37 +1543,38 @@ setup_workout_server <- function(input, output, session, rv) {
     parts   <- strsplit(input$log_set, "\\|")[[1]]
     if (length(parts) < 2) return()
     we_id   <- parts[1]
-    set_num <- as.integer(parts[2])
+    set_num <- suppressWarnings(as.integer(parts[2]))
+    if (is.na(set_num) || set_num < 1L) return()
     set_key  <- paste0("w_",   we_id, "_s", set_num)
     reps_key <- paste0("r_",   we_id, "_s", set_num)
     rpe_key  <- paste0("rpe_", we_id, "_s", set_num)
-    # Per-set note key — falls back to the legacy per-exercise field
-    # for any saved drafts still pending in localStorage.
-    note_key        <- paste0("note_", we_id, "_s", set_num)
-    legacy_note_key <- paste0("note_", we_id)
+    note_key <- paste0("note_", we_id, "_s", set_num)
 
-    weight <- tryCatch(as.numeric(input[[set_key]]),   error = \(e) NA)
-    reps   <- tryCatch({
-      v <- as.numeric(input[[reps_key]])
+    weight <- suppressWarnings(as.numeric(input[[set_key]] %||% NA))
+    reps   <- {
+      v <- suppressWarnings(as.numeric(input[[reps_key]] %||% NA))
       if (is.na(v)) NA_integer_ else as.integer(round(v))
-    }, error = \(e) NA_integer_)
-    rpe    <- tryCatch({
-      v <- as.numeric(input[[rpe_key]])
+    }
+    rpe    <- {
+      v <- suppressWarnings(as.numeric(input[[rpe_key]] %||% NA))
       if (is.na(v)) NA_integer_ else as.integer(min(10L, max(0L, round(v))))
-    }, error = \(e) NA_integer_)
-    notes  <- input[[note_key]] %||% input[[legacy_note_key]] %||% ""
+    }
+    notes  <- trimws(as.character(input[[note_key]] %||% ""))
 
     if (is.na(reps) || reps <= 0) {
       showNotification("Please enter reps before logging.", type = "warning")
       return()
     }
 
-    # Check for an existing entry (edit case): if it has an id,
-    # PATCH that row instead of inserting a duplicate.
+    # Existing entry (edit case): if it has an id, PATCH that row instead of
+    # inserting a duplicate.
     existing    <- if (length(rv$set_logs[[we_id]]) >= set_num)
                      rv$set_logs[[we_id]][[set_num]] else NULL
     existing_id <- tryCatch(existing$id, error = \(e) NULL)
+    is_edit     <- !is.null(existing_id) && nchar(as.character(existing_id)) > 0
 
+    # Blank weight / RPE / note are sent as JSON null (see .sb_json) — a
+    # bodyweight set with an empty weight box used to fail to save.
     log_row <- list(
       workout_exercise_id = we_id,
       user_id             = rv$user_id,
@@ -1588,25 +1586,17 @@ setup_workout_server <- function(input, output, session, rv) {
       notes               = if (nchar(notes) > 0) notes else NULL
     )
 
-    is_edit <- !is.null(existing_id) && nchar(as.character(existing_id)) > 0
-    resp    <- if (is_edit)
-                 sb_update("workout_set_logs",
-                           sprintf("?id=eq.%s", existing_id),
-                           log_row, token = rv$token)
-               else
-                 sb_insert("workout_set_logs", log_row, token = rv$token)
+    resp <- tryCatch(
+      if (is_edit) sb_update("workout_set_logs", sprintf("?id=eq.%s", existing_id),
+                             log_row, token = rv$token)
+      else         sb_insert("workout_set_logs", log_row, token = rv$token),
+      error = \(e) { message("log_set error: ", conditionMessage(e)); NULL })
 
-    if (resp$status_code %in% c(200, 201, 204)) {
-      # On insert, capture the new row id so future taps can edit it
-      if (!is_edit) {
-        new_id <- tryCatch({
-          body <- fromJSON(resp_body_string(resp), simplifyDataFrame = TRUE)
-          if (is.data.frame(body)) body$id[1] else body[[1]]$id
-        }, error = \(e) NULL)
-        log_row$id <- new_id
-      } else {
-        log_row$id <- existing_id
-      }
+    if (sb_ok(resp)) {
+      log_row$id <- if (is_edit) existing_id else tryCatch({
+        body <- fromJSON(resp_body_string(resp), simplifyDataFrame = TRUE)
+        if (is.data.frame(body)) body$id[1] else body[[1]]$id
+      }, error = \(e) NULL)
       log_row$editing <- FALSE
 
       current             <- rv$set_logs[[we_id]] %||% list()
@@ -1616,186 +1606,131 @@ setup_workout_server <- function(input, output, session, rv) {
       # Only start the rest timer for fresh logs — edits don't need a rest
       if (!is_edit && !is.null(rv$active_exercises)) {
         we_row <- rv$active_exercises[rv$active_exercises$id == we_id, ]
-        if (nrow(we_row) > 0) {
-          rest_s <- we_row$rest_seconds[1]
-          session$sendCustomMessage("start_rest_timer", list(seconds = rest_s))
-        }
+        if (nrow(we_row) > 0)
+          session$sendCustomMessage("start_rest_timer",
+                                    list(seconds = we_row$rest_seconds[1]))
       }
 
-      showNotification(
-        paste0("Set ", set_num,
-               if (is_edit) " updated ✓" else " logged ✓"),
-        type = "message", duration = 2)
+      showNotification(paste0("Set ", set_num, if (is_edit) " updated ✓" else " logged ✓"),
+                       type = "message", duration = 2)
     } else {
       # The set's values are mirrored to localStorage on the client, so a
-      # failure here (usually a dropped connection) doesn't lose data — the
-      # numbers stay in the boxes and the app reconnects/restores itself.
+      # failure here (usually a dropped connection) doesn't lose data.
       showNotification(
-        "Couldn't reach the server — your entry is saved on this device. Tap log again in a moment.",
+        "Couldn't save that set — your entry is kept on this device. Tap log again in a moment.",
         type = "warning", duration = 5)
     }
   })
 
-  # JS handler for rest timer + session timer reset
-  output$start_timer_js <- renderUI({
-    tags$script(HTML(
-      "Shiny.addCustomMessageHandler('start_rest_timer', function(msg) {
-         startRestTimer(msg.seconds);
-       });
-       Shiny.addCustomMessageHandler('reset_session_timer', function(msg) {
-         window.catrackWsStart = Date.now();
-       });"
-    ))
-  })
-
   # ── Finish session ───────────────────────────────────────────
   observeEvent(input$finish_session, {
-    if (is.null(rv$active_workout_id)) return()
+    wid <- rv$active_workout_id
+    if (is.null(wid)) return()
 
     # Guard against accidental finish with zero sets logged
-    total_logged <- sum(vapply(names(rv$set_logs),
-                               function(weid) length(rv$set_logs[[weid]]),
-                               integer(1)))
+    total_logged <- sum(vapply(rv$set_logs, .n_logged, integer(1)))
     if (total_logged == 0) {
       showNotification("No sets logged yet. Log at least one set before finishing.",
                        type = "warning", duration = 4)
       return()
     }
 
-    completed_at_str <- format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ")
+    now <- Sys.time()
 
-    # Robust duration: measure from the FIRST set actually logged in this
-    # workout to completion, straight from the DB. This survives any number of
-    # disconnects / reloads / restarts — the old client localStorage timer reset
-    # to ~0 after a reconnect or re-open, so a 30-minute workout was recorded as
-    # ~1 minute. Fall back to the client elapsed / server start only if there is
-    # no logged set to anchor to (shouldn't happen — finish requires >=1 set).
+    # Duration = first logged set -> now, straight from the DB, so it survives
+    # any number of disconnects / reloads. Fall back to the client clock.
     duration_mins <- tryCatch({
-      we_ids <- tryCatch(unique(as.character(rv$active_exercises$id)), error = \(e) character(0))
-      first_log <- NULL
-      if (length(we_ids) > 0) {
-        fl <- sb_select("workout_set_logs",
+      we_ids <- unique(as.character(rv$active_exercises$id))
+      fl <- if (length(we_ids) > 0)
+        sb_select("workout_set_logs",
           sprintf(paste0("?user_id=eq.%s&workout_exercise_id=in.(%s)",
                          "&select=logged_at&order=logged_at.asc&limit=1"),
                   rv$user_id, paste(we_ids, collapse = ",")),
           token = rv$token)
-        if (!is.null(fl) && nrow(fl) > 0) first_log <- as.character(fl$logged_at[1])
-      }
-      if (!is.null(first_log)) {
-        m <- as.numeric(difftime(as.POSIXct(completed_at_str, tz = "UTC"),
-                                 as.POSIXct(first_log,        tz = "UTC"), units = "mins"))
-        if (is.finite(m) && m >= 0) as.integer(round(m)) else NA_integer_
-      } else NA_integer_
+      first <- if (safe_nrow(fl) > 0) parse_utc(fl$logged_at[1]) else NA
+      m <- as.numeric(difftime(now, first, units = "mins"))
+      if (length(m) == 1 && is.finite(m) && m >= 0) as.integer(round(m)) else NA_integer_
     }, error = \(e) NA_integer_)
-
     if (is.na(duration_mins)) {
-      duration_mins <- tryCatch({
-        secs <- suppressWarnings(as.integer(input$session_elapsed_secs %||% NA_integer_))
-        if (!is.na(secs) && secs > 0) as.integer(round(secs / 60))
+      secs <- suppressWarnings(as.integer(input$session_elapsed_secs %||% NA_integer_))
+      duration_mins <- if (!is.na(secs) && secs > 0) as.integer(round(secs / 60))
         else if (!is.null(rv$session_start_time))
-          as.integer(as.numeric(Sys.time() - rv$session_start_time, units = "mins"))
+          as.integer(as.numeric(difftime(now, rv$session_start_time, units = "mins")))
         else NA_integer_
-      }, error = \(e) NA_integer_)
     }
 
-    update_data <- list(completed_at = completed_at_str)
+    completed_at_str <- utc_now()
+    # is_skipped = FALSE: completing a previously-skipped session un-skips it.
+    update_data <- list(completed_at = completed_at_str, is_skipped = FALSE)
     if (!is.na(duration_mins) && duration_mins >= 0)
       update_data$duration_minutes <- duration_mins
 
-    resp <- sb_update("workouts",
-                      sprintf("?id=eq.%s", rv$active_workout_id),
-                      update_data,
-                      token = rv$token)
-
-    message(sprintf("Finish session response: %d", resp$status_code))
+    resp <- tryCatch(sb_update("workouts", sprintf("?id=eq.%s", wid), update_data,
+                               token = rv$token),
+                     error = \(e) NULL)
+    if (!sb_ok(resp)) {
+      # Don't pretend it finished. Every set is already saved; only the
+      # "completed" stamp failed, so retrying is safe.
+      showNotification(
+        "Couldn't mark the session finished — your sets are saved. Check your connection and tap Finish again.",
+        type = "error", duration = 6)
+      return()
+    }
 
     # ── PR detection ─────────────────────────────────────────────
+    # Rep-based sets only (carries / holds log seconds, plyos are power — their
+    # e1RM is meaningless). Best set per exercise, ONE write + ONE toast each.
     tryCatch({
-      if (length(rv$set_logs) > 0 && !is.null(rv$active_exercises)) {
-        # Track running bests in a 3-column frame. fetch_prs() returns a
-        # full-width row (select=*), so appending a 3-column data.frame to it
-        # used to throw an rbind column-count mismatch — swallowed by the
-        # outer tryCatch, which aborted PR detection after the FIRST PR of the
-        # session (every later PR silently lost). Normalise up front so every
-        # append matches, and update the best IN PLACE so a later, smaller set
-        # can't overwrite a bigger one earlier in the session.
-        pr_cols <- c("exercise_name", "max_weight_lbs", "reps_at_max_weight")
-        existing_prs <- rv$prs
-        if (!is.null(existing_prs) && is.data.frame(existing_prs) &&
-            nrow(existing_prs) > 0 && all(pr_cols %in% names(existing_prs))) {
-          existing_prs <- existing_prs[, pr_cols, drop = FALSE]
-        } else {
-          existing_prs <- data.frame(exercise_name = character(0),
-                                     max_weight_lbs = numeric(0),
-                                     reps_at_max_weight = integer(0),
-                                     stringsAsFactors = FALSE)
-        }
-
-        for (we_id in names(rv$set_logs)) {
-          we_row <- rv$active_exercises[rv$active_exercises$id == we_id, ]
-          if (nrow(we_row) == 0) next
-          ex_id   <- we_row$exercise_id[1]
-          ex_name <- tryCatch(we_row$exercises[[1]]$name, error = \(e) NULL)
-          if (is.null(ex_name) || is.na(ex_name)) next
-
-          for (log in rv$set_logs[[we_id]]) {
-            w <- as.numeric(log$weight_lbs %||% 0)
-            r <- as.integer(log$reps_completed %||% 0)
-            if (is.na(w) || w <= 0 || is.na(r) || r <= 0) next
-            e1rm <- estimate_1rm(w, r)
-            if (is.na(e1rm) || e1rm <= 0) next
-
-            # Compare against the running best for this exercise (updated in
-            # place below), not the first row — so the DB never regresses.
-            row_idx  <- which(existing_prs$exercise_name == ex_name)
-            old_e1rm <- if (length(row_idx) > 0)
-              estimate_1rm(as.numeric(existing_prs$max_weight_lbs[row_idx[1]]),
-                           as.integer(existing_prs$reps_at_max_weight[row_idx[1]]))
-              else NA_real_
-            if (!is.na(old_e1rm) && e1rm <= old_e1rm) next  # not a PR
-
-            sb_upsert("personal_records",
-                      list(user_id            = rv$user_id,
-                           exercise_name      = ex_name,
-                           exercise_id        = ex_id,
-                           max_weight_lbs     = w,
-                           reps_at_max_weight = as.integer(r),
-                           last_logged_at     = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ")),
-                      token = rv$token)
-            showNotification(
-              paste0("New PR! ", ex_name, " — ~", round(e1rm), " lbs est. 1RM"),
-              type = "message", duration = 5)
-
-            if (length(row_idx) > 0) {
-              existing_prs$max_weight_lbs[row_idx[1]]     <- w
-              existing_prs$reps_at_max_weight[row_idx[1]] <- as.integer(r)
-            } else {
-              existing_prs <- rbind(existing_prs,
-                data.frame(exercise_name = ex_name, max_weight_lbs = w,
-                           reps_at_max_weight = as.integer(r),
-                           stringsAsFactors = FALSE))
-            }
-          }
+      ex  <- rv$active_exercises
+      prs <- rv$prs
+      best <- list()
+      for (we_id in names(rv$set_logs)) {
+        we_row <- ex[ex$id == we_id, ]
+        if (nrow(we_row) == 0 || !isTRUE(is_rep_based(we_row$set_type[1]))) next
+        ex_name <- .we_exercise_name(we_row)
+        if (is.na(ex_name)) next
+        for (lg in rv$set_logs[[we_id]]) {
+          if (is.null(lg)) next
+          w <- suppressWarnings(as.numeric(lg$weight_lbs %||% NA))
+          r <- suppressWarnings(as.integer(lg$reps_completed %||% NA))
+          if (is.na(w) || w <= 0 || is.na(r) || r <= 0) next
+          e1 <- estimate_1rm(w, r)
+          if (is.na(e1)) next
+          if (is.null(best[[ex_name]]) || e1 > best[[ex_name]]$e1)
+            best[[ex_name]] <- list(w = w, r = r, e1 = e1,
+                                    ex_id = as.character(we_row$exercise_id[1]))
         }
       }
+      new_prs <- character(0)
+      for (nm in names(best)) {
+        b <- best[[nm]]
+        old_e1 <- NA_real_
+        if (safe_nrow(prs) > 0 && "exercise_name" %in% names(prs)) {
+          k <- which(prs$exercise_name == nm)
+          if (length(k) > 0)
+            old_e1 <- max(vapply(k, function(j)
+              estimate_1rm(suppressWarnings(as.numeric(prs$max_weight_lbs[j])),
+                           suppressWarnings(as.integer(prs$reps_at_max_weight[j]))),
+              numeric(1)), na.rm = TRUE)
+        }
+        if (is.finite(old_e1) && b$e1 <= old_e1) next
+        if (.save_pr(rv$user_id, nm, b$ex_id, b$w, b$r, rv$token))
+          new_prs <- c(new_prs, sprintf("%s ~%d lbs", nm, round(b$e1)))
+      }
+      if (length(new_prs) > 0)
+        showNotification(paste0(if (length(new_prs) > 1) "New PRs! " else "New PR! ",
+                                paste(new_prs, collapse = " · "), " est. 1RM"),
+                         type = "message", duration = 6)
     }, error = \(e) message("PR detection error: ", e$message))
 
     rv$all_logs <- NULL
-    # Refresh PRs from the DB (rather than nulling) so the Progress tab and
-    # the next session's PR detection both see freshly-written records.
     rv$prs <- tryCatch(fetch_prs(rv$user_id, rv$token), error = \(e) NULL)
+    # Refresh the dashboard's workouts (this used to call a server()-local
+    # helper that doesn't exist here, so the finished card never updated).
+    refresh_workouts(rv)
 
-    tryCatch({
-      workouts <- sb_select("workouts",
-                            sprintf("?program_id=eq.%s&order=week_number,session_number",
-                                    rv$program$id),
-                            token = rv$token)
-      if (safe_nrow(workouts) > 0) rv$workouts <- workouts
-    }, error = \(e) message("Reload workouts error: ", e$message))
-
-    # Build summary data before clearing in-memory state
     rv$summary_data <- list(
-      workout_id    = rv$active_workout_id,
+      workout_id    = wid,
       workout       = rv$active_workout,
       exercises     = rv$active_exercises,
       set_logs      = rv$set_logs,
@@ -1804,9 +1739,8 @@ setup_workout_server <- function(input, output, session, rv) {
       notes         = ""
     )
 
-    if (!is.null(rv$active_workout_id))
-      session$sendCustomMessage("clear_ws_start",
-        list(workout_id = rv$active_workout_id))
+    session$sendCustomMessage("clear_ws_start", list(workout_id = wid))
+    session$sendCustomMessage("stop_rest_timer", list())
     rv$active_workout_id <- NULL
     rv$active_workout    <- NULL
     rv$active_exercises  <- NULL
@@ -1824,7 +1758,10 @@ setup_workout_server <- function(input, output, session, rv) {
     rv$swap_suggestions <- NULL
 
     tryCatch({
-      user_equip <- rv$profile$equipment_available[[1]] %||%
+      # The PROGRAM's equipment is the source of truth (Edit Gear updates it);
+      # the profile list is only a fallback.
+      user_equip <- tryCatch(rv$program$equipment_snapshot[[1]], error = \(e) NULL) %||%
+        tryCatch(rv$profile$equipment_available[[1]], error = \(e) NULL) %||%
         c("dumbbells", "bench", "cable_machine", "pullup_bar", "bodyweight")
       # Exclude every exercise already in today's session so a swap never
       # duplicates something you're already doing.
@@ -1834,7 +1771,6 @@ setup_workout_server <- function(input, output, session, rv) {
       rv$swap_suggestions <- get_swap_suggestions(
         current_ex_id  = rv$swap_ex_id,
         user_equipment = user_equip,
-        user_token     = rv$token,
         exclude_ids    = exclude_ids
       )
     }, error = function(e) {
@@ -1859,80 +1795,78 @@ setup_workout_server <- function(input, output, session, rv) {
     # SAFETY: only act on a swap the user actually opened in this session. A
     # reconnect can replay a buffered confirm_swap after the modal state was
     # cleared; without this guard a stale/duplicated event could re-fire the
-    # block-swap regeneration. Require real UUIDs and a known scope too.
-    .is_uuid <- function(x) is.character(x) && length(x) == 1 && !is.na(x) &&
-      grepl("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$", x)
+    # block swap. Require real UUIDs and a known scope too.
     if (is.null(rv$swap_we_id) || !identical(we_id, rv$swap_we_id)) return()
-    if (!.is_uuid(we_id) || !.is_uuid(new_ex_id)) return()
+    if (!.is_uuid(we_id) || !.is_uuid(new_ex_id) || !.is_uuid(rv$swap_ex_id %||% "")) return()
     if (!scope %in% c("session", "block")) return()
+    old_ex_id <- rv$swap_ex_id
 
-    # Detect if swapping back to original exercise; if so, clear the SUBST badge
+    # Swapping back to the slot's original exercise clears the SUBST badge.
+    # The slot's FIRST swap holds its true original. (The column is swapped_at —
+    # the old query ordered by a non-existent created_at, so it always failed
+    # and the badge never cleared.)
     orig_swap <- tryCatch(
       sb_select("exercise_swaps",
-                sprintf("?workout_exercise_id=eq.%s&order=created_at.desc&limit=1", we_id),
+                sprintf("?workout_exercise_id=eq.%s&order=swapped_at.asc&limit=1", we_id),
                 token = rv$token),
       error = \(e) NULL)
-    is_back_to_original <- !is.null(orig_swap) && nrow(orig_swap) > 0 &&
-      orig_swap$original_exercise_id[1] == new_ex_id
+    is_back_to_original <- safe_nrow(orig_swap) > 0 &&
+      identical(as.character(orig_swap$original_exercise_id[1]), new_ex_id)
 
-    # Keep tracking sensible when the swap crosses exercise "types": a carry
-    # logs time/steps, an isometric hold logs seconds, everything else logs
-    # reps. Adjust set_type (and the rep field for time-based work) to match the
-    # NEW exercise; preserve the slot's rep prescription for ordinary swaps, and
-    # keep a drop-set designation if both old and new are ordinary lifts.
-    patch <- list(exercise_id = new_ex_id, is_swapped = !is_back_to_original)
+    lib     <- tryCatch(get_exercise_library(), error = \(e) NULL)
+    nx      <- if (!is.null(lib)) lib[lib$id == new_ex_id, , drop = FALSE] else NULL
     orig_st <- tryCatch(as.character(
       rv$active_exercises$set_type[rv$active_exercises$id == we_id][1]), error = \(e) "working")
-    nx <- tryCatch(sb_select("exercises",
-      sprintf(paste0("?id=eq.%s&select=name,category,movement_pattern,",
-                     "default_rep_range_low,default_rep_range_high"), new_ex_id),
-      token = rv$token), error = \(e) NULL)
-    if (!is.null(nx) && nrow(nx) > 0) {
-      nm  <- tolower(as.character(nx$name[1] %||% ""))
-      cat_ <- tolower(as.character(nx$category[1] %||% ""))
-      pat  <- tolower(as.character(nx$movement_pattern[1] %||% ""))
-      if (grepl("carry", nm) || pat == "locomotion") {
-        patch$set_type <- "carry"; patch$rep_range_low <- 20L; patch$rep_range_high <- 40L
-      } else if (cat_ == "isometric") {
-        patch$set_type <- "isometric"
-        patch$rep_range_low  <- as.integer(nx$default_rep_range_low[1]  %||% 20L)
-        patch$rep_range_high <- as.integer(nx$default_rep_range_high[1] %||% 45L)
-      } else if (cat_ == "plyometric") {
-        patch$set_type <- "plyometric"
-      } else if (orig_st %in% c("carry", "isometric", "plyometric", "timed")) {
-        # Swapping a time/power slot back to an ordinary lift → log reps again.
-        patch$set_type <- "working"
-        patch$rep_range_low  <- as.integer(nx$default_rep_range_low[1]  %||% 8L)
-        patch$rep_range_high <- as.integer(nx$default_rep_range_high[1] %||% 12L)
-      }
+    extra   <- swap_patch_for(nx, orig_st)
+
+    r <- tryCatch(
+      sb_update("workout_exercises", sprintf("?id=eq.%s", we_id),
+                c(list(exercise_id = new_ex_id, is_swapped = !is_back_to_original), extra),
+                token = rv$token),
+      error = \(e) NULL)
+    if (!sb_ok(r)) {
+      showNotification("Swap didn't save — check your connection and try again.",
+                       type = "error", duration = 5)
+      return()
     }
-    sb_update("workout_exercises", sprintf("?id=eq.%s", we_id), patch, token = rv$token)
+    tryCatch(
+      sb_insert("exercise_swaps",
+                list(user_id = rv$user_id, workout_exercise_id = we_id,
+                     original_exercise_id = old_ex_id,
+                     replacement_exercise_id = new_ex_id, scope = scope),
+                token = rv$token),
+      error = \(e) message("swap audit insert failed: ", conditionMessage(e)))
 
-    sb_insert("exercise_swaps",
-              list(user_id = rv$user_id, workout_exercise_id = we_id,
-                   original_exercise_id    = rv$swap_ex_id,
-                   replacement_exercise_id = new_ex_id, scope = scope),
-              token = rv$token)
-
+    n_more <- 0L
     if (scope == "block" && !is.null(rv$active_workout) && !is.null(rv$program)) {
-      current_week <- rv$active_workout$week_number[1]
-      tryCatch(
-        regenerate_from_week(rv$program$id, rv$user_id,
-                             current_week, rv$swap_ex_id, new_ex_id),
-        error = \(e) message("Block regenerate error: ", e$message))
+      n_more <- tryCatch(
+        apply_block_swap(as.character(rv$program$id), rv$user_id, rv$token,
+                         rv$active_workout$week_number[1], old_ex_id, new_ex_id,
+                         patch_extra = extra, skip_we_id = we_id),
+        error = \(e) { message("Block swap error: ", e$message); 0L })
     }
 
-    we <- sb_select("workout_exercises",
-                    sprintf("?workout_id=eq.%s&select=*,exercises(*)&order=exercise_order",
-                            rv$active_workout_id), token = rv$token)
-    rv$active_exercises <- we
+    we <- tryCatch(.load_workout_exercises(rv$active_workout_id, rv$token),
+                   error = \(e) NULL)
+    if (!is.null(we)) {
+      rv$active_exercises <- we
+      # The slot now holds a different exercise — reload its "Last:" and
+      # suggested weight (they used to keep showing the OLD exercise's numbers).
+      rv$last_perf_map <- tryCatch(
+        fetch_variant_last_perf(we, rv$user_id, rv$token,
+                                current_week = rv$active_workout$week_number[1] %||% NA),
+        error = \(e) rv$last_perf_map)
+    }
     rv$swap_we_id       <- NULL
     rv$swap_ex_id       <- NULL
     rv$swap_suggestions <- NULL
 
     showNotification(
       paste0("Swapped! ",
-             if (scope == "block") "Updated for rest of block." else "This session only."),
+             if (scope == "block")
+               sprintf("Also updated %d upcoming session%s in this block.",
+                       n_more, if (n_more == 1) "" else "s")
+             else "This session only."),
       type = "message", duration = 3)
   })
 
@@ -1962,7 +1896,7 @@ setup_workout_server <- function(input, output, session, rv) {
 # Returns a flat list (ranked) of items:
 #   id, name, primary_muscles(chr), equipment_label, rep_low, rep_high,
 #   group ("direct"|"alternate"), level ("easier"|"harder"|NA), is_curated
-get_swap_suggestions <- function(current_ex_id, user_equipment, user_token,
+get_swap_suggestions <- function(current_ex_id, user_equipment,
                                  exclude_ids = character(0), max_n = 8L) {
 
   parse_arr <- function(val) {
@@ -1971,12 +1905,12 @@ get_swap_suggestions <- function(current_ex_id, user_equipment, user_token,
     character(0)
   }
   has_equipment <- function(eq) {
-    req <- eq[nchar(eq) > 0]
+    req <- eq[!is.na(eq) & nchar(eq) > 0]
     if (length(req) == 0) return(TRUE)
     all(req %in% c(tolower(user_equipment), "bodyweight"))
   }
   equip_label <- function(eq) {
-    eq <- eq[nchar(eq) > 0]
+    eq <- eq[!is.na(eq) & nchar(eq) > 0]
     if (length(eq) == 0 || all(eq == "bodyweight"))            return("Bodyweight")
     if (any(grepl("machine|pulldown|leg_press|pec_dec|hack|pendulum|belt_squat|smith", eq)))
       return("Machine")
@@ -1987,36 +1921,21 @@ get_swap_suggestions <- function(current_ex_id, user_equipment, user_token,
     if ("resistance_bands" %in% eq)                            return("Band")
     tools::toTitleCase(gsub("_", " ", eq[1]))
   }
-  # Only label difficulty when the name makes it unambiguous — never guess.
-  swap_level <- function(nm) {
-    cn <- tolower(nm)
-    if (grepl("assisted|band", cn)) return("easier")
-    if (grepl("eccentric|nordic|pistol|deficit|weighted|single-leg|single leg|single-arm|single arm|deep|sissy|reverse nordic|copenhagen|depth", cn))
-      return("harder")
-    NA_character_
-  }
 
-  # ── Current exercise ──
-  cur <- sb_select("exercises", sprintf("?id=eq.%s&select=*", current_ex_id),
-                   token = user_token)
-  if (is.null(cur) || nrow(cur) == 0) return(list())
+  # The library is cached at process level (it only changes via seed scripts),
+  # so a swap no longer costs two full-library round-trips.
+  pool <- get_exercise_library()
+  if (is.null(pool) || nrow(pool) == 0) return(list())
+  cur <- pool[pool$id == current_ex_id, , drop = FALSE]
+  if (nrow(cur) == 0) return(list())
   cur_pat  <- tolower(as.character(cur$movement_pattern[1] %||% ""))
   cur_cat  <- tolower(as.character(cur$category[1] %||% ""))
   cur_prim <- parse_arr(cur$primary_muscles[[1]])
   cur_sec  <- parse_arr(cur$secondary_muscles[[1]])
-  cur_lvl  <- swap_level(as.character(cur$name[1] %||% ""))
   subs     <- tolower(trimws(na.omit(c(
                 tryCatch(cur$substitution_1[1], error = \(e) NA),
                 tryCatch(cur$substitution_2[1], error = \(e) NA)))))
   subs     <- subs[nchar(subs) > 0]
-
-  # ── Whole library, one fetch ──
-  pool <- sb_select("exercises",
-    paste0("?select=id,name,category,movement_pattern,primary_muscles,",
-           "secondary_muscles,equipment_required,default_rep_range_low,",
-           "default_rep_range_high"),
-    token = user_token)
-  if (is.null(pool) || nrow(pool) == 0) return(list())
 
   excl <- unique(c(current_ex_id, exclude_ids))
   out  <- list()
@@ -2040,8 +1959,8 @@ get_swap_suggestions <- function(current_ex_id, user_equipment, user_token,
     if (!same_pat && prim_ov == 0) next
 
     score <- prim_ov * 20 + sec_ov * 5
-    if (same_pat)             score <- score + 100
-    if (cat_ == cur_cat)      score <- score + 30
+    if (same_pat)              score <- score + 100
+    if (cat_ == cur_cat)       score <- score + 30
     if (tolower(nm) %in% subs) score <- score + 60          # curated pick
 
     out[[length(out) + 1L]] <- list(
@@ -2051,7 +1970,7 @@ get_swap_suggestions <- function(current_ex_id, user_equipment, user_token,
       rep_low  = pool$default_rep_range_low[i]  %||% 8L,
       rep_high = pool$default_rep_range_high[i] %||% 12L,
       group    = if (same_pat) "direct" else "alternate",
-      level    = swap_level(nm),
+      level    = exercise_level(nm),
       is_curated = tolower(nm) %in% subs,
       score = score)
   }

@@ -18,7 +18,6 @@ server <- function(input, output, session) {
     token_acquired = NULL,    # Sys.time() the access token was issued (for proactive refresh)
     user_id      = NULL,
     user_email   = NULL,
-    auth_mode    = "login",   # "login" | "signup"
     auth_error   = NULL,
     
     # App navigation
@@ -58,11 +57,8 @@ server <- function(input, output, session) {
     prs                = NULL,
     selected_exercise  = NULL,
 
-    # Profile editing
-    profile_edit        = list(),
-    recovery_token      = NULL,
-    pw_reset_error      = NULL,
     streak              = NULL,
+    progress_metric     = "e1rm",
     
     # Programs management
     all_programs        = NULL,
@@ -97,14 +93,9 @@ server <- function(input, output, session) {
     summary_notes_saved = FALSE
   )
   
-  # ── Helper: safe nrow that never returns NULL ───────────────
-  safe_nrow <- function(x) {
-    if (is.null(x)) return(0L)
-    if (is.data.frame(x)) return(nrow(x))
-    if (is.list(x)) return(length(x))
-    0L
-  }
-  
+  # (safe_nrow / refresh_workouts live in global.R so the setup_*_server
+  #  files can call them too.)
+
   # ── Helper: load user data after login ─────────────────────
   load_user_data <- function() {
     req(rv$token, rv$user_id)
@@ -125,7 +116,8 @@ server <- function(input, output, session) {
                               sprintf("?user_id=eq.%s&is_active=eq.true&order=created_at.desc&limit=1",
                                       rv$user_id), token = rv$token)
       rv$program <- if (safe_nrow(program) > 0) program[1, ] else NULL
-      
+      rv$workouts <- NULL
+
       if (!is.null(rv$program)) {
         workouts    <- sb_select("workouts",
                                  sprintf("?program_id=eq.%s&order=week_number,session_number",
@@ -153,36 +145,7 @@ server <- function(input, output, session) {
     })
   }
   
-  # ── Helper: refresh just the workouts list ─────────────────
-  # Call this any time a workout status changes
-  refresh_workouts <- function() {
-    req(rv$token, rv$program)
-    tryCatch({
-      workouts <- sb_select("workouts",
-                            sprintf("?program_id=eq.%s&order=week_number,session_number",
-                                    rv$program$id),
-                            token = rv$token)
-      rv$workouts <- if (safe_nrow(workouts) > 0) workouts else NULL
-      message(sprintf("Workouts refreshed: %d rows, %d completed",
-                      safe_nrow(rv$workouts),
-                      if (!is.null(rv$workouts) && "completed_at" %in% names(rv$workouts))
-                        sum(!is.na(rv$workouts$completed_at) &
-                              nchar(as.character(rv$workouts$completed_at)) > 5)
-                      else 0L))
-      # Recalculate streak any time workouts update
-      rv$streak <- calculate_streak(rv$workouts, rv$program)
-    }, error = function(e) {
-      message("refresh_workouts error: ", conditionMessage(e))
-    })
-  }
-
-  # ── KIOSK AUTO-LOGIN ───────────────────────────────────────
-  # Single-user app: sign in automatically as the owner from CATRACK_EMAIL /
-  # CATRACK_PASSWORD (global.R) so there is no login screen. Runs once at
-  # session start. RLS still applies (a real user JWT is obtained). Falls back
-  # to the manual login form if the creds are missing or rejected, so the app
-  # never bricks. The localStorage session-restore path still works: since
-  # rv$token is set here first, restore_session_refresh no-ops.
+  # ── USERNAME SIGN-IN ───────────────────────────────────────
   # Shared post-auth routine: given Supabase credentials, sign in, wire up the
   # session, persist the refresh token + username for next time, load the user's
   # data, and route. Returns TRUE on success. RLS applies (a real user JWT).
@@ -250,87 +213,6 @@ server <- function(input, output, session) {
         identical(rv$page, "loading")) { rv$page <- "login"; .login_fallback(FALSE) }
   })
 
-  # ── AUTH: switch login/signup mode ─────────────────────────
-  observeEvent(input$switch_auth_mode, {
-    rv$auth_mode  <- input$switch_auth_mode
-    rv$auth_error <- NULL
-  })
-  
-  # ── AUTH: handle login / signup action ─────────────────────
-  observeEvent(input$auth_action, {
-    rv$auth_error <- NULL
-    email    <- trimws(input$auth_email %||% "")
-    password <- input$auth_password %||% ""
-    
-    if (nchar(email) == 0 || nchar(password) == 0) {
-      rv$auth_error <- "Please enter your email and password."; return()
-    }
-    
-    if (input$auth_action == "signup") {
-      # Validate
-      if (nchar(input$auth_password2 %||% "") == 0 ||
-          input$auth_password != input$auth_password2) {
-        rv$auth_error <- "Passwords don't match."; return()
-      }
-      if (nchar(input$signup_name %||% "") == 0) {
-        rv$auth_error <- "Please enter a display name."; return()
-      }
-      result <- sb_signup(email, password)
-      if (result$status %in% c(200, 201)) {
-        # After signup, log in to get token
-        result <- sb_login(email, password)
-      }
-    } else {
-      result <- sb_login(email, password)
-    }
-    
-    # Extract token safely — Supabase may nest it differently
-    token_val <- tryCatch(result$body$access_token, error = \(e) NULL)
-    
-    if (result$status %in% c(200, 201) && !is.null(token_val) && nchar(token_val) > 0) {
-      rv$token          <- token_val
-      rv$refresh_token  <- tryCatch(result$body$refresh_token, error = \(e) NULL)
-      rv$token_acquired <- Sys.time()
-      rv$user_id       <- tryCatch(result$body$user$id,    error = \(e) NULL)
-      rv$user_email    <- tryCatch(result$body$user$email, error = \(e) NULL)
-
-      # Persist refresh token to localStorage so screen-timeout doesn't sign out
-      if (!is.null(rv$refresh_token) && nchar(rv$refresh_token) > 0) {
-        session$sendCustomMessage("save_auth_session", list(
-          refresh_token = rv$refresh_token,
-          email         = rv$user_email %||% ""
-        ))
-      }
-
-      if (identical(input$auth_action, "signup")) {
-        rv$ob_name <- trimws(input$signup_name %||% "")
-        # Persist the signup name immediately so the user never has to
-        # retype it later — onboarding pre-fills from the profile and
-        # subsequent program regens read it from there too.
-        if (!is.null(rv$user_id) && nchar(rv$ob_name) > 0) {
-          tryCatch(
-            sb_upsert("user_profiles",
-                      list(id = rv$user_id, display_name = rv$ob_name),
-                      token = rv$token),
-            error = \(e) message("Signup display_name save failed: ", e$message))
-        }
-      }
-
-      load_user_data()
-    } else {
-      msg <- tryCatch(
-        paste(
-          result$body$error_description %||%
-            result$body$msg %||%
-            result$body$message %||%
-            "Login failed. Check your email and password."
-        ),
-        error = \(e) "Login failed. Please try again."
-      )
-      rv$auth_error <- msg
-    }
-  })
-  
   # ── ONBOARDING: goal selection ──────────────────────────────
   observeEvent(input$select_goal, {
     rv$ob_goal <- input$select_goal
@@ -430,17 +312,13 @@ server <- function(input, output, session) {
             pullup_baseline  = as.integer(rv$ob_pullup_baseline %||% 0L),
             equipment_available = I(rv$ob_equipment)
           )
-          sb_upsert("user_profiles", profile_data, token = rv$token)
+          if (!sb_ok(sb_upsert("user_profiles", profile_data, token = rv$token)))
+            stop("couldn't save your profile")
 
-          # Deactivate any existing active programs before creating new one
-          tryCatch(
-            sb_update("programs",
-              sprintf("?user_id=eq.%s&is_active=eq.true", rv$user_id),
-              list(is_active = FALSE),
-              token = rv$token),
-            error = \(e) NULL)
-
-          # 2. Generate program (uses service key for bulk writes)
+          # 2. Generate program (uses service key for bulk writes). The old
+          # active program is deactivated INSIDE generate_program, only after
+          # the new one is fully written — so a failed generation no longer
+          # leaves the user with no active program.
           setProgress(0.4, detail = "Selecting exercises...")
           program_id <- generate_program(
             user_id           = rv$user_id,
@@ -513,8 +391,7 @@ server <- function(input, output, session) {
     }
 
     # ── Username sign-in (typed username, no password; auto-continues when a
-    #    username is remembered). The email/password login_page_ui remains as a
-    #    deep fallback but is not shown in normal operation. ──
+    #    username is remembered). ──
     if (page == "login") {
       return(tagList(
         username_login_ui(),
@@ -588,7 +465,6 @@ server <- function(input, output, session) {
                            ),
 
                            "workout" = div(class = "ct-content-with-nav",
-                                           uiOutput("timer_js"),
                                            if (!is.null(rv$active_workout_id) && !is.null(rv$active_workout)) {
                                              tagList(
                                                workout_screen_ui(
@@ -645,9 +521,7 @@ server <- function(input, output, session) {
                                               rename_current_name = rv$rename_current_name,
                                               delete_program_id   = rv$delete_program_id,
                                               delete_program_name = rv$delete_program_name
-                                            ),
-                                            if (!is.null(rv$skip_workout_id))
-                                              skip_modal_ui(rv$skip_workout_id, rv$skip_session_label %||% "Session")
+                                            )
                            ),
                            
                            "summary" = div(class = "ct-content-with-nav",
@@ -658,10 +532,6 @@ server <- function(input, output, session) {
                                                  "No summary available.")
                            ),
 
-                           "password_reset" = div(style = "padding:20px;",
-                                                  password_reset_ui(error_msg = rv$pw_reset_error)
-                           ),
-                           
                            "profile" = div(class = "ct-content-with-nav",
                                            profile_page_ui(
                                              profile      = rv$profile,
@@ -690,7 +560,11 @@ server <- function(input, output, session) {
                               rv$rename_current_name %||% ""),
             if (!is.null(rv$delete_program_id))
               delete_program_modal_ui(rv$delete_program_id,
-                                      rv$delete_program_name %||% "Program"))
+                                      rv$delete_program_name %||% "Program"),
+            # Skip confirmation is triggered from the DASHBOARD — it used to be
+            # rendered only on the Programs page, so tapping Skip did nothing.
+            if (!is.null(rv$skip_workout_id))
+              skip_modal_ui(rv$skip_workout_id, rv$skip_session_label %||% "Session"))
   })
   
   # ── Workout screen setup ────────────────────────────────────
@@ -701,25 +575,8 @@ server <- function(input, output, session) {
   setup_summary_server(input, output, session, rv)
   setup_methodology_server(input, output, session, rv)
   
-  # ── Timer JS handler output ──────────────────────────────────
-  output$timer_js <- renderUI({
-    tags$script(HTML(
-      "Shiny.addCustomMessageHandler('start_rest_timer', function(msg) {
-         startRestTimer(msg.seconds);
-       });
-       Shiny.addCustomMessageHandler('reset_session_timer', function(msg) {
-         window.catrackWsStart = Date.now();
-       });
-       // Clear the persisted session-start on explicit close/finish so a
-       // later reopen of the same workout starts a fresh elapsed timer
-       // (reconnect mid-session does NOT clear it, so it still resumes).
-       Shiny.addCustomMessageHandler('clear_ws_start', function(msg) {
-         if (msg && msg.workout_id)
-           localStorage.removeItem('catrack_ws_start_' + msg.workout_id);
-       });"
-    ))
-  })
-  
+  # (Rest-timer / session-clock JS + message handlers live statically in ui.R.)
+
   # Holds the last-page hint sent by the browser before login completes.
   # Applied AFTER load_user_data() so we route to the user's prior view.
   pending_last_view <- reactiveVal(NULL)
@@ -733,8 +590,10 @@ server <- function(input, output, session) {
       session$sendCustomMessage("trigger_input",
         list(name = "start_from_preview", value = view$workout_id))
     } else if (nchar(view$page %||% "") > 0 &&
-               view$page %in% c("dashboard","progress","profile",
-                                "programs","preview","summary")) {
+               # Only pages that rebuild their own data. "preview" / "summary"
+               # depend on in-memory state that a reload loses, so restoring
+               # them left the user stuck on "Loading preview…".
+               view$page %in% c("dashboard","progress","profile","programs")) {
       rv$page    <- view$page
       rv$nav_tab <- if (view$page %in% c("dashboard","progress","profile"))
                       view$page else "dashboard"
@@ -761,8 +620,8 @@ server <- function(input, output, session) {
     req(!is.null(input$restore_session_refresh), nchar(input$restore_session_refresh) > 0)
     if (!is.null(rv$token)) return()  # already logged in
 
-    result <- sb_refresh(input$restore_session_refresh)
-    if (result$status %in% c(200, 201)) {
+    result <- tryCatch(sb_refresh(input$restore_session_refresh), error = \(e) NULL)
+    if (!is.null(result) && isTRUE(result$status %in% c(200, 201))) {
       new_token <- tryCatch(result$body$access_token, error = \(e) NULL)
       if (!is.null(new_token) && nchar(new_token) > 0) {
         rv$token          <- new_token
@@ -791,17 +650,21 @@ server <- function(input, output, session) {
   })
 
   # Persist current page + active workout id so a disconnect during a
-  # workout returns the user to that session, not the dashboard.
+  # workout returns the user to that session, not the dashboard. The workout id
+  # is persisted ONLY while the workout screen is showing — leaving via the
+  # bottom nav / back-swipe used to keep it "open", so any later reload (even
+  # days later) yanked the user back into that old session.
   observe({
     page <- rv$page
     wid  <- rv$active_workout_id
     # Don't persist pre-auth pages
-    if (is.null(page) || page %in% c("login","onboarding","password_reset")) {
+    if (is.null(page) || page %in% c("loading","login","onboarding")) {
       session$sendCustomMessage("save_last_view",
         list(page = "", workout_id = ""))
     } else {
       session$sendCustomMessage("save_last_view",
-        list(page = page, workout_id = wid %||% ""))
+        list(page = page,
+             workout_id = if (identical(page, "workout")) wid %||% "" else ""))
     }
   })
 
@@ -854,12 +717,20 @@ server <- function(input, output, session) {
     rv$delete_program_id   <- NULL
     rv$delete_program_name <- NULL
     rv$streak           <- NULL
-    rv$profile_edit   <- list()
-    rv$recovery_token <- NULL
-    rv$pw_reset_error <- NULL
-    rv$set_logs       <- list()
-    rv$exercise_history <- list()
-    rv$auth_mode    <- "login"
+    # Two people share this app — clear everything user-specific so the next
+    # person never sees the previous one's session state.
+    rv$set_logs          <- list()
+    rv$exercise_history  <- list()
+    rv$last_perf_map     <- list()
+    rv$active_workout_id <- NULL
+    rv$active_workout    <- NULL
+    rv$active_exercises  <- NULL
+    rv$preview_workout_id <- NULL
+    rv$preview_workout   <- NULL
+    rv$preview_exercises <- NULL
+    rv$summary_data      <- NULL
+    rv$selected_exercise <- NULL
+    rv$skip_workout_id   <- NULL
     rv$auth_error   <- NULL
     rv$page         <- "login"
     rv$nav_tab      <- "dashboard"
@@ -874,7 +745,6 @@ server <- function(input, output, session) {
       rv$ob_equipment <- tryCatch(
         rv$profile$equipment_available[[1]],
         error = \(e) rv$ob_equipment)
-      rv$profile_edit <- list()  # reset edits
     }
   })
   

@@ -1,7 +1,7 @@
 {
   "name": "CatRack",
   "short_name": "CatRack",
-  "description": "Workout tracking & AI programming",
+  "description": "Workout tracking & science-based programming",
   "start_url": "./",
   "display": "standalone",
   "background_color": "#0f0f0f",

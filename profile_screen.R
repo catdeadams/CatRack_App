@@ -1,6 +1,6 @@
 # ============================================================
 # profile_screen.R — CaTrack  (Session 11)
-# Profile editing, password reset, streak tracking
+# Profile editing, streak tracking
 # ============================================================
 
 # ── STREAK CALCULATION ────────────────────────────────────────
@@ -120,42 +120,6 @@ streak_badge_ui <- function(streak) {
     ),
     div(style = paste0("font-size:28px; font-weight:700; color:", color, ";"),
         streak$current)
-  )
-}
-
-# ── PASSWORD RESET ────────────────────────────────────────────
-
-# Call this from server when type=recovery detected in URL
-supabase_set_password <- function(access_token, new_password) {
-  request(paste0(SUPABASE_URL, "/auth/v1/user")) |>
-    req_headers(
-      "apikey"        = SUPABASE_ANON_KEY,
-      "Authorization" = paste("Bearer", access_token),
-      "Content-Type"  = "application/json"
-    ) |>
-    req_body_raw(toJSON(list(password = new_password), auto_unbox = TRUE)) |>
-    req_method("PUT") |>
-    req_error(is_error = \(r) FALSE) |>
-    req_perform()
-}
-
-password_reset_ui <- function(error_msg = NULL) {
-  div(class = "ct-onboard-step",
-    div(class = "ct-logo-wrap", catrack_logo_svg("full")),
-    div(class = "ct-tagline", "Set your new password"),
-
-    div(class = "ct-auth-card",
-      h5("New Password", style = "font-weight:700; margin-bottom:20px; color:#f0f0f0;"),
-
-      if (!is.null(error_msg))
-        div(class = "ct-alert ct-alert-error", error_msg),
-
-      passwordInput("new_password",  "New Password",    placeholder = "At least 8 characters"),
-      passwordInput("new_password2", "Confirm Password", placeholder = "Same as above"),
-
-      tags$button("Set Password", class = "ct-btn-primary",
-        onclick = "Shiny.setInputValue('submit_new_password', Math.random(), {priority:'event'})")
-    )
   )
 }
 
@@ -284,19 +248,27 @@ profile_page_ui <- function(profile, user_email, program,
                   div(style = "color:#f0f0f0; font-weight:600; margin-top:2px;",
                       paste0(length(cur_equip %||% character(0)), " items")))
             ),
-            # ── Edit Gear / Edit Frequency buttons
-            div(style = "background:#1a120a; border:1px solid #854F0B; border-radius:8px;
-                         padding:10px 12px; margin-bottom:12px;
-                         font-size:11px; color:#888; line-height:1.4;",
-                "Editing gear or frequency rebuilds the remaining weeks of this program. ",
-                "Completed sessions stay logged."),
-            div(style = "display:flex; flex-direction:column; gap:8px;",
-              tags$button("Edit Gear",
-                class = "ct-btn-secondary",
-                onclick = "Shiny.setInputValue('profile_open_edit_gear', Math.random(), {priority:'event'})"),
-              tags$button("Edit Frequency (2 / 3 days)",
-                class = "ct-btn-secondary",
-                onclick = "Shiny.setInputValue('profile_open_edit_freq', Math.random(), {priority:'event'})")
+            # ── Edit Gear / Edit Frequency buttons (hidden for custom programs —
+            #    rebuilding would replace the athlete's hand-built exercises)
+            if (is_custom_program(program))
+              div(style = "background:#161616; border:1px solid #262626; border-radius:8px;
+                           padding:10px 12px; font-size:11px; color:#888; line-height:1.4;",
+                  "This is a custom plan, so it isn't rebuilt automatically. ",
+                  "Use the ⇄ swap button in a session to change an exercise.")
+            else tagList(
+              div(style = "background:#1a120a; border:1px solid #854F0B; border-radius:8px;
+                           padding:10px 12px; margin-bottom:12px;
+                           font-size:11px; color:#888; line-height:1.4;",
+                  "Editing gear or frequency rebuilds the upcoming weeks of this program. ",
+                  "Any week where you've completed or logged a session is kept exactly as it is."),
+              div(style = "display:flex; flex-direction:column; gap:8px;",
+                tags$button("Edit Gear",
+                  class = "ct-btn-secondary",
+                  onclick = "Shiny.setInputValue('profile_open_edit_gear', Math.random(), {priority:'event'})"),
+                tags$button("Edit Frequency (2 / 3 days)",
+                  class = "ct-btn-secondary",
+                  onclick = "Shiny.setInputValue('profile_open_edit_freq', Math.random(), {priority:'event'})")
+              )
             )
           )
       )
@@ -442,53 +414,6 @@ profile_edit_freq_modal_ui <- function(current_spw) {
 
 setup_profile_server <- function(input, output, session, rv) {
 
-  # ── Detect password reset token from URL ─────────────────
-  # JS injected into UI catches the URL hash on page load
-  observe({
-    token_data <- input$url_recovery_token %||% ""
-    if (nchar(token_data) < 10) return()
-    # Parse access_token from hash: #access_token=XXX&...&type=recovery
-    if (grepl("type=recovery", token_data)) {
-      parts   <- strsplit(gsub("^#", "", token_data), "&")[[1]]
-      kv      <- setNames(
-        sapply(parts, function(p) URLdecode(strsplit(p,"=")[[1]][2])),
-        sapply(parts, function(p) strsplit(p,"=")[[1]][1])
-      )
-      rv$recovery_token <- kv[["access_token"]] %||% NULL
-      if (!is.null(rv$recovery_token)) {
-        rv$page <- "password_reset"
-      }
-    }
-  })
-
-  # ── Submit new password ───────────────────────────────────
-  observeEvent(input$submit_new_password, {
-    req(rv$recovery_token)
-    pw1 <- input$new_password  %||% ""
-    pw2 <- input$new_password2 %||% ""
-
-    if (nchar(pw1) < 8) {
-      rv$pw_reset_error <- "Password must be at least 8 characters."; return()
-    }
-    if (pw1 != pw2) {
-      rv$pw_reset_error <- "Passwords don't match."; return()
-    }
-
-    resp <- supabase_set_password(rv$recovery_token, pw1)
-    if (resp$status_code %in% c(200, 201)) {
-      rv$recovery_token <- NULL
-      rv$pw_reset_error <- NULL
-      rv$page           <- "login"
-      rv$auth_error     <- NULL
-      showNotification("Password updated! Please log in.",
-                       type="message", duration=4)
-    } else {
-      body <- tryCatch(fromJSON(resp_body_string(resp))$message,
-                       error=\(e) "Unknown error")
-      rv$pw_reset_error <- paste("Error:", body)
-    }
-  })
-
   # ── Toggle the program card open / closed ────────────────
   observeEvent(input$profile_toggle_program, {
     rv$profile_expanded <- !isTRUE(rv$profile_expanded)
@@ -521,7 +446,43 @@ setup_profile_server <- function(input, output, session, rv) {
     rv$profile_edit_spw <- as.integer(input$profile_pick_freq)
   })
 
-  # ── Save Gear → regen remaining weeks ─────────────────────
+  # Shared: rebuild the upcoming weeks, then reload program/workouts/profile.
+  # regenerate_remaining_weeks() itself works out which weeks are safe (no
+  # completed session, no logged set) and refuses custom programs.
+  rebuild_upcoming <- function(label, ...) {
+    if (is_custom_program(rv$program)) {
+      showNotification("This is a custom plan, so it isn't rebuilt automatically.",
+                       type = "warning", duration = 5)
+      return(invisible(FALSE))
+    }
+    withProgress(message = "Rebuilding upcoming weeks...", value = 0.4, {
+      tryCatch({
+        res <- regenerate_remaining_weeks(program_id = rv$program$id,
+                                          user_id    = rv$user_id, ...)
+        setProgress(0.9)
+        prog <- sb_select("programs", sprintf("?id=eq.%s", rv$program$id),
+                          token = rv$token)
+        if (!is.null(prog)) rv$program <- prog[1, ]
+        refresh_workouts(rv)
+        pf <- sb_select("user_profiles", sprintf("?id=eq.%s", rv$user_id),
+                        token = rv$token)
+        if (!is.null(pf)) rv$profile <- pf[1, ]
+        fw <- res$from_week %||% NA
+        showNotification(
+          if (!is.na(fw) && fw <= 12)
+            sprintf("%s Weeks %d–12 rebuilt; everything you've done is unchanged.", label, fw)
+          else sprintf("%s Every week already has logged work, so nothing was rebuilt.", label),
+          type = "message", duration = 5)
+        TRUE
+      }, error = function(e) {
+        showNotification(paste("Rebuild failed:", conditionMessage(e)),
+                         type = "error", duration = 8)
+        FALSE
+      })
+    })
+  }
+
+  # ── Save Gear → rebuild upcoming weeks ────────────────────
   observeEvent(input$profile_save_gear, {
     req(rv$token, rv$program)
     new_equip <- rv$ob_equipment %||% character(0)
@@ -529,33 +490,16 @@ setup_profile_server <- function(input, output, session, rv) {
       showNotification("Pick at least one piece of equipment first.",
                        type = "warning", duration = 4); return()
     }
-    withProgress(message = "Rebuilding remaining weeks...", value = 0.4, {
-      tryCatch({
-        regenerate_remaining_weeks(
-          program_id    = rv$program$id,
-          user_id       = rv$user_id,
-          new_equipment = new_equip
-        )
-        setProgress(0.9)
-        # Reload program + workouts
-        prog <- sb_select("programs", sprintf("?id=eq.%s", rv$program$id),
-                          token = rv$token)
-        if (!is.null(prog)) rv$program <- prog[1, ]
-        workouts <- sb_select("workouts",
-          sprintf("?program_id=eq.%s&order=week_number,session_number",
-                  rv$program$id), token = rv$token)
-        rv$workouts <- workouts
-        showNotification("Equipment updated. Remaining weeks rebuilt.",
-                         type = "message", duration = 4)
-      }, error = function(e) {
-        showNotification(paste("Rebuild failed:", conditionMessage(e)),
-                         type = "error", duration = 8)
-      })
-    })
+    # Persist on the profile too: swap suggestions and future programs read it
+    # (it used to stay stale, so swaps still offered the old gear's exercises).
+    tryCatch(sb_update("user_profiles", sprintf("?id=eq.%s", rv$user_id),
+                       list(equipment_available = I(new_equip)), token = rv$token),
+             error = \(e) NULL)
+    rebuild_upcoming("Equipment updated.", new_equipment = new_equip)
     rv$profile_edit_gear <- FALSE
   })
 
-  # ── Save Frequency → regen remaining weeks ────────────────
+  # ── Save Frequency → rebuild upcoming weeks ───────────────
   observeEvent(input$profile_save_freq, {
     req(rv$token, rv$program)
     new_spw <- as.integer(rv$profile_edit_spw %||% 3L)
@@ -565,35 +509,12 @@ setup_profile_server <- function(input, output, session, rv) {
     if (new_spw == as.integer(rv$program$sessions_per_week %||% 3L)) {
       rv$profile_edit_freq <- FALSE; return()
     }
-    withProgress(message = "Rebuilding remaining weeks...", value = 0.4, {
-      tryCatch({
-        regenerate_remaining_weeks(
-          program_id            = rv$program$id,
-          user_id               = rv$user_id,
-          new_sessions_per_week = new_spw
-        )
-        setProgress(0.9)
-        # Also persist on the user profile so future programs default to it
-        sb_update("user_profiles", sprintf("?id=eq.%s", rv$user_id),
-                  list(sessions_per_week = new_spw), token = rv$token)
-        prog <- sb_select("programs", sprintf("?id=eq.%s", rv$program$id),
-                          token = rv$token)
-        if (!is.null(prog)) rv$program <- prog[1, ]
-        workouts <- sb_select("workouts",
-          sprintf("?program_id=eq.%s&order=week_number,session_number",
-                  rv$program$id), token = rv$token)
-        rv$workouts <- workouts
-        pf <- sb_select("user_profiles", sprintf("?id=eq.%s", rv$user_id),
-                        token = rv$token)
-        if (!is.null(pf)) rv$profile <- pf[1, ]
-        showNotification(sprintf("Frequency set to %dx/week. Remaining weeks rebuilt.",
-                                 new_spw),
-                         type = "message", duration = 4)
-      }, error = function(e) {
-        showNotification(paste("Rebuild failed:", conditionMessage(e)),
-                         type = "error", duration = 8)
-      })
-    })
+    # Also persist on the user profile so future programs default to it
+    tryCatch(sb_update("user_profiles", sprintf("?id=eq.%s", rv$user_id),
+                       list(sessions_per_week = new_spw), token = rv$token),
+             error = \(e) NULL)
+    rebuild_upcoming(sprintf("Frequency set to %dx/week.", new_spw),
+                     new_sessions_per_week = new_spw)
     rv$profile_edit_freq <- FALSE
     rv$profile_edit_spw  <- NULL
   })

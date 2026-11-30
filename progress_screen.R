@@ -27,17 +27,32 @@ estimate_1rm <- function(weight, reps) {
 }
 
 fetch_all_logs <- function(user_id, token) {
-  # Fetch newest-first so the row cap drops the OLDEST history, not the most
-  # recent (an asc order + cap silently hid new sessions once the cap was
-  # hit). Downstream code assumes ascending order (last row = most recent),
-  # so re-sort ascending before returning.
-  logs <- sb_select("workout_set_logs",
+  # Paginated (sb_select_all), so the project's API max-rows cap (1000 by
+  # default) can't silently drop history. Newest-first so any cap would drop
+  # the OLDEST rows; re-sorted ascending below (downstream code assumes the
+  # last row is the most recent).
+  logs <- sb_select_all("workout_set_logs",
             sprintf(paste0("?user_id=eq.%s&is_warmup=eq.false",
-                           "&select=*,workout_exercises(exercise_id,exercises(name,category,primary_muscles))",
-                           "&order=logged_at.desc&limit=5000"), user_id),
+                           "&select=*,workout_exercises(exercise_id,workout_id,set_type,",
+                           "exercises(name,category,primary_muscles),workouts(week_number))",
+                           "&order=logged_at.desc"), user_id),
             token = token)
   if (is.null(logs) || nrow(logs) == 0) return(logs)
-  logs[order(as.POSIXct(logs$logged_at, tz = "UTC")), , drop = FALSE]
+  # Flatten the embed ONCE into plain columns (ex_name, workout_id, set_type,
+  # week, date). The UI used to call get_ex_name() per row in three separate
+  # loops over every log.
+  n  <- nrow(logs)
+  we <- logs$workout_exercises
+  pick <- function(df, nm) if (is.data.frame(df) && nm %in% names(df)) df[[nm]] else rep(NA, n)
+  ex <- if (is.data.frame(we)) we$exercises else NULL
+  wk <- if (is.data.frame(we)) we$workouts  else NULL
+  logs$ex_name    <- as.character(pick(ex, "name"))
+  logs$workout_id <- as.character(pick(we, "workout_id"))
+  logs$set_type   <- as.character(pick(we, "set_type"))
+  logs$week       <- suppressWarnings(as.integer(pick(wk, "week_number")))
+  logs$ts         <- parse_utc(logs$logged_at)
+  logs$date       <- as.Date(logs$ts, tz = APP_TZ)
+  logs[order(logs$ts), , drop = FALSE]
 }
 
 fetch_prs <- function(user_id, token) {
@@ -53,6 +68,7 @@ fetch_prs <- function(user_id, token) {
 # The old code used [[i]] which indexes the nested COLUMN, not the row, so it
 # returned NA for everything. Handle both the nested-df and list-column shapes.
 get_ex_name <- function(logs, i) {
+  if ("ex_name" %in% names(logs)) return(logs$ex_name[i])   # pre-flattened
   tryCatch({
     we <- logs$workout_exercises
     if (is.null(we)) return(NA_character_)
@@ -88,20 +104,31 @@ get_ex_name <- function(logs, i) {
 compute_exercise_sessions <- function(logs_df, program = NULL) {
   if (is.null(logs_df) || nrow(logs_df) == 0) return(NULL)
   d <- logs_df
-  d$date     <- as.Date(as.POSIXct(d$logged_at))
+  if (!"date" %in% names(d)) d$date <- local_date(d$logged_at)
   d$weight_n <- suppressWarnings(as.numeric(d$weight_lbs))
   d$reps_n   <- suppressWarnings(as.integer(d$reps_completed))
   d$rpe_n    <- suppressWarnings(as.numeric(d$rpe_actual))
-  d$e1rm     <- mapply(estimate_1rm, d$weight_n, d$reps_n)
+  # Carries / holds log SECONDS — an e1RM from them is meaningless, so they
+  # chart max "reps" (seconds) instead.
+  rep_based  <- if ("set_type" %in% names(d)) is_rep_based(d$set_type) else rep(TRUE, nrow(d))
+  d$e1rm     <- ifelse(rep_based, mapply(estimate_1rm, d$weight_n, d$reps_n), NA_real_)
   notes_raw  <- if ("notes" %in% names(d)) d$notes else rep(NA, nrow(d))
-  d$note_txt <- ifelse(is.na(notes_raw), "", as.character(notes_raw))
+  d$note_txt <- vapply(notes_raw, function(x) {
+    n <- trimws(as.character(x %||% ""))
+    if (n %in% c("", "NA", "NULL", "{}", "[]", "null")) "" else n
+  }, character(1), USE.NAMES = FALSE)
   d <- d[!is.na(d$date), ]
   if (nrow(d) == 0) return(NULL)
+  # One "session" = one workout (the old grouping by UTC calendar date split
+  # evening sessions in two and merged doubles on the same day).
+  d$session <- if ("workout_id" %in% names(d))
+    ifelse(is.na(d$workout_id), as.character(d$date), d$workout_id) else as.character(d$date)
 
-  has_weight <- any(!is.na(d$weight_n) & d$weight_n > 0)
+  has_weight <- any(rep_based & !is.na(d$weight_n) & d$weight_n > 0)
   start      <- tryCatch(as.Date(program$start_date), error = \(e) NA)
+  if (length(start) != 1) start <- NA   # no active program -> as.Date(NULL)
 
-  rows <- lapply(split(d, d$date), function(g) {
+  rows <- lapply(split(d, d$session), function(g) {
     # Rank sets to find the "best" one: prefer est-1RM, then weight, then reps
     score <- g$e1rm
     if (all(is.na(score))) score <- g$weight_n
@@ -111,7 +138,8 @@ compute_exercise_sessions <- function(logs_df, program = NULL) {
           else which.max(replace(g$weight_n, is.na(g$weight_n), -Inf))
     notes_all <- unique(g$note_txt[nchar(g$note_txt) > 0])
     data.frame(
-      date        = g$date[1],
+      session     = g$session[1],
+      date        = min(g$date),
       best_e1rm   = if (all(is.na(g$e1rm)))     NA_real_    else max(g$e1rm, na.rm = TRUE),
       best_weight = g$weight_n[bi],
       best_reps   = g$reps_n[bi],
@@ -119,7 +147,7 @@ compute_exercise_sessions <- function(logs_df, program = NULL) {
       top_weight  = if (all(is.na(g$weight_n))) NA_real_    else max(g$weight_n, na.rm = TRUE),
       max_reps    = if (all(is.na(g$reps_n)))   NA_integer_ else max(g$reps_n, na.rm = TRUE),
       n_sets      = nrow(g),
-      volume      = sum(g$weight_n * g$reps_n, na.rm = TRUE),
+      volume      = if (all(is.na(g$e1rm))) 0 else sum(g$weight_n * g$reps_n, na.rm = TRUE),
       notes       = paste(notes_all, collapse = " · "),
       stringsAsFactors = FALSE
     )
@@ -223,7 +251,9 @@ exercise_summary_ui <- function(sessions, metric = "e1rm") {
 build_exercise_set_rows <- function(logs_df) {
   if (is.null(logs_df) || nrow(logs_df) == 0) return(NULL)
   d <- logs_df
-  d$date <- as.Date(as.POSIXct(d$logged_at))
+  if (!"date" %in% names(d)) d$date <- local_date(d$logged_at)
+  d$session <- if ("workout_id" %in% names(d))
+    ifelse(is.na(d$workout_id), as.character(d$date), d$workout_id) else as.character(d$date)
   d$wt   <- suppressWarnings(as.numeric(d$weight_lbs))
   d$reps <- suppressWarnings(as.integer(d$reps_completed))
   d$rpe  <- suppressWarnings(as.numeric(d$rpe_actual))
@@ -233,7 +263,7 @@ build_exercise_set_rows <- function(logs_df) {
     n <- trimws(as.character(raw_notes[k] %||% ""))
     if (n %in% c("", "NA", "NULL", "{}", "[]", "null")) "" else n
   }, character(1))
-  d <- d[!is.na(d$date), c("date", "sn", "wt", "reps", "rpe", "note")]
+  d <- d[!is.na(d$date), c("session", "date", "sn", "wt", "reps", "rpe", "note")]
   if (nrow(d) == 0) return(NULL)
   d[order(d$date, replace(d$sn, is.na(d$sn), .Machine$integer.max)), ]
 }
@@ -258,7 +288,10 @@ exercise_detail_list_ui <- function(sessions, set_rows = NULL) {
         paste0(r$best_weight, " lbs × ", r$best_reps,
                if (!is.na(r$best_rpe)) paste0(" @ RPE ", r$best_rpe) else "")
       else paste0(r$max_reps, " reps (BW)")
-      day_sets <- if (!is.null(set_rows)) set_rows[set_rows$date == r$date, ] else NULL
+      day_sets <- if (!is.null(set_rows)) {
+        if ("session" %in% names(set_rows) && "session" %in% names(r))
+          set_rows[set_rows$session == r$session, ] else set_rows[set_rows$date == r$date, ]
+      } else NULL
       div(style = "padding:8px 0;border-bottom:1px solid #1a1a1a;",
           div(style = "display:flex;justify-content:space-between;align-items:baseline;gap:8px;",
               div(style = "font-size:12px;color:#ddd;font-weight:600;white-space:nowrap;",
@@ -297,9 +330,13 @@ exercise_detail_list_ui <- function(sessions, set_rows = NULL) {
 
 plot_weekly_volume <- function(logs_df) {
   if (is.null(logs_df) || nrow(logs_df) == 0) return(NULL)
-  logs_df$logged_at <- as.POSIXct(logs_df$logged_at)
-  logs_df$week      <- as.Date(cut(as.Date(logs_df$logged_at), "week"))
-  logs_df$volume    <- as.numeric(logs_df$weight_lbs) * as.numeric(logs_df$reps_completed)
+  # Rep-based sets only (carry / hold "reps" are seconds), local-time weeks.
+  if ("set_type" %in% names(logs_df)) logs_df <- logs_df[is_rep_based(logs_df$set_type), ]
+  if (nrow(logs_df) == 0) return(NULL)
+  d <- if ("date" %in% names(logs_df)) logs_df$date else local_date(logs_df$logged_at)
+  logs_df$week      <- as.Date(cut(d, "week"))
+  logs_df$volume    <- suppressWarnings(as.numeric(logs_df$weight_lbs) *
+                                          as.numeric(logs_df$reps_completed))
   weekly <- logs_df |> group_by(week) |>
     summarise(total_volume = sum(volume, na.rm=TRUE), .groups="drop") |> tail(12)
   
@@ -321,11 +358,10 @@ plot_weekly_volume <- function(logs_df) {
 
 deload_banner_ui <- function(program, workouts) {
   if (is.null(program)) return(NULL)
-  start <- tryCatch(as.Date(program$start_date), error=\(e) NULL)
-  if (is.null(start)) return(NULL)
-  current_week  <- as.integer(floor(as.numeric(Sys.Date()-start)/7))+1L
-  week_in_block <- ((current_week-1L) %% 4L)+1L
-  if (week_in_block != 4L) return(NULL)
+  # Same PROGRESS-based week as the dashboard (it used the calendar, so the
+  # banner fired in the wrong week for anyone ahead of / behind schedule).
+  current_week <- program_current_week(program, workouts)
+  if (!isTRUE(is_deload_week(current_week))) return(NULL)
   div(style="background:#1a120a;border:1px solid #854F0B;border-radius:10px;
              padding:12px 16px;margin-bottom:14px;display:flex;align-items:flex-start;gap:12px;",
       div(style="font-size:20px;flex-shrink:0;", "🔄"),
@@ -338,20 +374,35 @@ deload_banner_ui <- function(program, workouts) {
   )
 }
 
-overload_reminder_ui <- function(logs) {
+# "Weight hasn't moved in 3 sessions". Compares the TOP weight of each of the
+# last 3 non-deload SESSIONS per exercise — the old version compared the last 3
+# SETS (usually one session at one weight), so it fired almost always. Only
+# rep-based exercises that are in the current program and were trained in the
+# last 3 weeks count (rotated-out lifts aren't "stale").
+overload_reminder_ui <- function(logs, current_ex_names = NULL) {
   if (is.null(logs) || nrow(logs) < 6) return(NULL)
   tryCatch({
-    logs$weight_n <- as.numeric(logs$weight_lbs)
-    logs$date     <- as.Date(as.POSIXct(logs$logged_at))
-    logs$ex_name  <- sapply(seq_len(nrow(logs)), \(i) get_ex_name(logs, i))
-    stale <- logs |>
-      filter(!is.na(ex_name), !is.na(weight_n)) |>
-      group_by(ex_name) |> arrange(date) |>
-      summarise(n_sess=n_distinct(date), wts=list(weight_n[order(date)]), .groups="drop") |>
-      filter(n_sess >= 3) |>
-      rowwise() |>
-      mutate(no_prog = (max(tail(unlist(wts),3)) - min(tail(unlist(wts),3))) < 2.5) |>
-      filter(no_prog) |> head(2)
+    d <- logs
+    d$weight_n <- suppressWarnings(as.numeric(d$weight_lbs))
+    if (!"ex_name" %in% names(d)) d$ex_name <- sapply(seq_len(nrow(d)), \(i) get_ex_name(d, i))
+    if (!"date" %in% names(d))    d$date    <- local_date(d$logged_at)
+    d$session <- if ("workout_id" %in% names(d))
+      ifelse(is.na(d$workout_id), as.character(d$date), d$workout_id) else as.character(d$date)
+    keep <- !is.na(d$ex_name) & !is.na(d$weight_n) & d$weight_n > 0
+    if ("set_type" %in% names(d)) keep <- keep & is_rep_based(d$set_type)
+    if ("week" %in% names(d))     keep <- keep & !is_deload_week(d$week)
+    if (length(current_ex_names) > 0) keep <- keep & d$ex_name %in% current_ex_names
+    d <- d[keep, ]
+    if (nrow(d) == 0) return(NULL)
+    per_sess <- d |>
+      group_by(ex_name, session) |>
+      summarise(date = min(date), top = max(weight_n), .groups = "drop")
+    stale <- per_sess |>
+      group_by(ex_name) |> arrange(date, .by_group = TRUE) |>
+      summarise(n_sess = n(), last_date = max(date),
+                spread = { t <- tail(top, 3); max(t) - min(t) }, .groups = "drop") |>
+      filter(n_sess >= 3, spread < 2.5, last_date >= Sys.Date() - 21) |>
+      head(2)
     if (nrow(stale) == 0) return(NULL)
     div(style="background:#0a0f1a;border:1px solid #185FA5;border-radius:10px;
                padding:12px 16px;margin-bottom:14px;display:flex;align-items:flex-start;gap:12px;",
@@ -369,11 +420,19 @@ overload_reminder_ui <- function(logs) {
 
 progress_screen_ui <- function(logs, prs, program=NULL, workouts=NULL,
                                selected_exercise=NULL, metric="e1rm") {
+  # Exercises logged in the ACTIVE program (for the overload reminder).
+  current_ex_names <- tryCatch({
+    if (!is.null(logs) && "workout_id" %in% names(logs) && safe_nrow(workouts) > 0)
+      unique(na.omit(logs$ex_name[logs$workout_id %in% as.character(workouts$id)]))
+    else NULL
+  }, error = \(e) NULL)
   ex_names <- character(0)
   if (!is.null(logs) && nrow(logs) > 0) {
-    ex_names <- tryCatch(
-      sort(unique(na.omit(sapply(seq_len(nrow(logs)), \(i) get_ex_name(logs, i))))),
-      error=\(e) character(0))
+    ex_names <- tryCatch({
+      nm <- if ("ex_name" %in% names(logs)) logs$ex_name
+            else sapply(seq_len(nrow(logs)), \(i) get_ex_name(logs, i))
+      sort(unique(na.omit(nm)))
+    }, error=\(e) character(0))
   }
   # Resolve the effective selection using the SAME fallback the server-side
   # exercise_sessions() reactive uses (most-recently-logged exercise), so the
@@ -387,7 +446,7 @@ progress_screen_ui <- function(logs, prs, program=NULL, workouts=NULL,
         div(style="font-size:18px;font-weight:700;color:#f0f0f0;","Progress"),
         div(style="font-size:12px;color:#555;","History, records, and estimated 1RM")),
     deload_banner_ui(program, workouts),
-    overload_reminder_ui(logs),
+    overload_reminder_ui(logs, current_ex_names = current_ex_names),
     div(style="background:#161616;border-radius:12px;padding:16px;margin-bottom:12px;border:1px solid #222;",
         div(class="ct-section-title","WEEKLY VOLUME — LAST 12 WEEKS"),
         if (!is.null(logs) && nrow(logs) > 0)
@@ -493,10 +552,9 @@ setup_progress_server <- function(input, output, session, rv) {
     ex_name <- rv$selected_exercise %||%
       tryCatch(get_ex_name(rv$all_logs, nrow(rv$all_logs)), error = \(e) NULL)
     if (is.null(ex_name) || is.na(ex_name)) return(NULL)
-    keep <- vapply(seq_len(nrow(rv$all_logs)),
-                   \(i) isTRUE(identical(get_ex_name(rv$all_logs, i), ex_name)),
-                   logical(1))
-    ex_logs <- rv$all_logs[keep, ]
+    nm <- if ("ex_name" %in% names(rv$all_logs)) rv$all_logs$ex_name
+          else vapply(seq_len(nrow(rv$all_logs)), \(i) get_ex_name(rv$all_logs, i), character(1))
+    ex_logs <- rv$all_logs[!is.na(nm) & nm == ex_name, ]
     if (nrow(ex_logs) == 0) return(NULL)
     list(summary = compute_exercise_sessions(ex_logs, rv$program),
          raw     = ex_logs)

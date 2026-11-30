@@ -223,7 +223,112 @@ ui <- page_fluid(
         var b = document.getElementById('pwa-banner');
         if (b) b.style.display = 'none';
       }
+    ")),
+
+    # ── Workout timers (static: loaded once, never re-rendered) ──
+    # These used to be injected via tags$head on EVERY workout re-render (so
+    # <script> tags piled up with each logged set), and the rest-timer bar
+    # lived inside the re-rendered page — the start_rest_timer message arrives
+    # BEFORE the re-render, so the fresh DOM came back hidden. The bar now
+    # lives outside main_ui (see #rest-timer-section below).
+    tags$script(HTML("
+      window.catrackTimer = null; window.catrackSeconds = 0;
+      window.catrackTotal = 0;    window.catrackLastTotal = 0;
+      function showTimerSection() {
+        var el = document.getElementById('rest-timer-section');
+        if (el) el.style.display = 'flex';
+      }
+      function hideTimerSection() {
+        var el = document.getElementById('rest-timer-section');
+        if (el) el.style.display = 'none';
+      }
+      function updateTimerDisplay() {
+        var m = Math.floor(window.catrackSeconds / 60), s = window.catrackSeconds % 60;
+        var pct = window.catrackTotal > 0 ? Math.round(100 * window.catrackSeconds / window.catrackTotal) : 100;
+        var disp = document.getElementById('rest-timer-display');
+        var bar  = document.getElementById('rest-timer-bar');
+        if (disp) { disp.innerText = m + ':' + (s < 10 ? '0' : '') + s; disp.style.color = '#f0f0f0'; }
+        if (bar)  bar.style.width = pct + '%';
+      }
+      function startRestTimer(seconds) {
+        seconds = parseInt(seconds, 10);
+        if (!seconds || seconds <= 0) return;
+        clearInterval(window.catrackTimer);
+        window.catrackLastTotal = seconds; window.catrackSeconds = seconds;
+        window.catrackTotal = seconds;
+        showTimerSection(); updateTimerDisplay();
+        window.catrackTimer = setInterval(function() {
+          window.catrackSeconds--;
+          updateTimerDisplay();
+          if (window.catrackSeconds <= 0) {
+            clearInterval(window.catrackTimer); window.catrackTimer = null;
+            var bar = document.getElementById('rest-timer-bar');
+            var disp = document.getElementById('rest-timer-display');
+            if (bar)  bar.style.width = '0%';
+            if (disp) { disp.innerText = 'Rest done!'; disp.style.color = '#1D9E75'; }
+            if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+            setTimeout(hideTimerSection, 3000);
+          }
+        }, 1000);
+      }
+      function restartTimer() { if (window.catrackLastTotal > 0) startRestTimer(window.catrackLastTotal); }
+      function stopTimer() { clearInterval(window.catrackTimer); window.catrackTimer = null; hideTimerSection(); }
+
+      // Session elapsed clock, persisted per workout so it survives reloads.
+      function ctStartSessionTimer(wid) {
+        var key = 'catrack_ws_start_' + wid, now = Date.now();
+        var stored = parseInt(localStorage.getItem(key), 10);
+        if (stored && (now - stored) < 6 * 3600 * 1000) window.catrackWsStart = stored;
+        else { window.catrackWsStart = now; localStorage.setItem(key, String(now)); }
+        if (window.catrackElapsedInterval) clearInterval(window.catrackElapsedInterval);
+        function tick() {
+          var el = document.getElementById('session-elapsed');
+          if (!el) return;
+          var e = Math.floor((Date.now() - window.catrackWsStart) / 1000);
+          el.innerText = Math.floor(e / 60) + ':' + ((e % 60) < 10 ? '0' : '') + (e % 60);
+        }
+        window.catrackElapsedInterval = setInterval(tick, 1000);
+        tick();
+      }
+
+      $(document).on('shiny:connected', function() {
+        if (window._ctTimerHandlers) return;
+        window._ctTimerHandlers = true;
+        Shiny.addCustomMessageHandler('start_rest_timer', function(msg) { startRestTimer(msg.seconds); });
+        Shiny.addCustomMessageHandler('stop_rest_timer',  function(msg) { stopTimer(); });
+        // Clear the persisted session start on explicit close/finish so a later
+        // reopen starts a fresh clock (a reconnect does NOT clear it).
+        Shiny.addCustomMessageHandler('clear_ws_start', function(msg) {
+          if (msg && msg.workout_id) localStorage.removeItem('catrack_ws_start_' + msg.workout_id);
+        });
+      });
     "))
+  ),
+  # ── Rest timer bar (static, floats above the bottom nav) ─────
+  tags$div(
+    id = "rest-timer-section",
+    style = paste0(
+      "display:none; position:fixed; left:50%; transform:translateX(-50%);",
+      "bottom:64px; width:calc(100% - 24px); max-width:456px; z-index:150;",
+      "background:#111; border:1px solid #1D9E75; border-radius:12px;",
+      "padding:12px 16px; align-items:center; gap:12px;",
+      "box-shadow:0 -4px 20px rgba(0,0,0,0.6);"),
+    tags$div(style = "font-size:13px; color:#1D9E75;", "▶"),
+    tags$div(style = "flex:1;",
+      tags$div(id = "rest-timer-display",
+               style = paste0("font-size:24px; font-weight:700; color:#f0f0f0;",
+                              "font-variant-numeric:tabular-nums; line-height:1;"), ""),
+      tags$div(style = "background:#222; border-radius:3px; height:3px; margin-top:6px;",
+        tags$div(id = "rest-timer-bar",
+                 style = paste0("height:100%; background:#1D9E75; border-radius:3px;",
+                                "width:100%; transition:width 1s linear;")))),
+    tags$div(style = "display:flex; gap:6px;",
+      tags$button("⟳", onclick = "restartTimer()",
+        style = paste0("background:#1a2a1f; border:1px solid #0F6E56; border-radius:8px;",
+                       "padding:6px 9px; font-size:15px; color:#1D9E75; cursor:pointer; line-height:1;")),
+      tags$button("Skip", onclick = "stopTimer()",
+        style = paste0("background:#1e1e1e; border:none; border-radius:8px; padding:6px 10px;",
+                       "font-size:11px; color:#888; cursor:pointer; white-space:nowrap;")))
   ),
   # ── PWA install banner (shown by JS above) ─────────────────
   tags$div(

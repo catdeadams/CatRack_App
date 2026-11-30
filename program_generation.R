@@ -26,57 +26,71 @@ if (!exists("SUPABASE_URL") || nchar(SUPABASE_URL) == 0) {
 }
 
 # ── SUPABASE HELPERS ─────────────────────────────────────────
-sb_post <- function(table, data, upsert = FALSE) {
-  prefer <- if (upsert) "resolution=merge-duplicates" else "return=representation"
-  request(paste0(SUPABASE_URL, "/rest/v1/", table)) |>
+# Service-key requests (bypass RLS). Used only for program generation, where
+# every write is scoped to a program_id this code just created or validated.
+.svc_req <- function(path) {
+  request(paste0(SUPABASE_URL, "/rest/v1/", path)) |>
     req_headers(
       "apikey"        = SUPABASE_SERVICE_KEY,
       "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY),
       "Content-Type"  = "application/json",
-      "Prefer"        = prefer
+      "Accept"        = "application/json"
     ) |>
-    req_body_raw(toJSON(data, auto_unbox = TRUE, na = "null")) |>
+    req_timeout(if (exists("HTTP_TIMEOUT_S")) HTTP_TIMEOUT_S else 20) |>
+    req_error(is_error = \(r) FALSE)
+}
+
+.svc_json <- function(data) toJSON(data, auto_unbox = TRUE, na = "null", null = "null")
+
+sb_post <- function(table, data, return_rows = TRUE) {
+  .svc_req(table) |>
+    req_headers("Prefer" = if (return_rows) "return=representation" else "return=minimal") |>
+    req_body_raw(.svc_json(data)) |>
     req_method("POST") |>
-    req_error(is_error = \(r) FALSE) |>
     req_perform()
 }
 
+# Returns the parsed rows, list() for an empty result, or NULL on ERROR — so
+# callers can tell "nothing there" from "couldn't check".
 sb_get <- function(table, params = "") {
-  resp <- request(paste0(SUPABASE_URL, "/rest/v1/", table, params)) |>
-    req_headers(
-      "apikey"        = SUPABASE_SERVICE_KEY,
-      "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY),
-      "Accept"        = "application/json"
-    ) |>
-    req_error(is_error = \(r) FALSE) |>
-    req_perform()
+  resp <- .svc_req(paste0(table, params)) |> req_perform()
   if (resp$status_code == 200) fromJSON(resp_body_string(resp), simplifyDataFrame = TRUE)
   else { cat("sb_get error:", resp_body_string(resp), "\n"); NULL }
 }
 
+# SAFETY: refuse an unscoped write. An empty/collapsed filter would rewrite or
+# delete every row in the table (root cause of the 2026-09-17 DB Fly
+# corruption). The filter must be "?...=<op>.<value>" with a real value.
+.svc_filter_ok <- function(params) {
+  if (exists(".sb_filter_ok")) return(.sb_filter_ok(params))
+  length(params) == 1 && !is.na(params) && is.character(params) &&
+    startsWith(params, "?") && nchar(params) >= 5 &&
+    grepl("=(eq|in|gte|lte|gt|lt|neq|like|ilike|is)\\.[^&]", params)
+}
+
 sb_patch <- function(table, params, data) {
-  # SAFETY: refuse an unscoped PATCH. An empty/collapsed filter here would
-  # rewrite every row in the table (root cause of the 2026-09-17 DB Fly
-  # corruption). The filter must be "?...=<op>.<value>" with a real value.
-  if (length(params) != 1 || is.na(params) || !is.character(params) ||
-      !startsWith(params, "?") || nchar(params) < 5 ||
-      !grepl("=(eq|in|gte|lte|gt|lt|neq|like|ilike|is)\\.[^&]", params)) {
+  if (!.svc_filter_ok(params)) {
     warning(sprintf("sb_patch REFUSED unscoped filter on '%s': '%s'",
                     table, paste(params, collapse = "")))
     return(list(status_code = 400L, refused = TRUE))
   }
-  request(paste0(SUPABASE_URL, "/rest/v1/", table, params)) |>
-    req_headers(
-      "apikey"        = SUPABASE_SERVICE_KEY,
-      "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY),
-      "Content-Type"  = "application/json",
-      "Prefer"        = "return=representation"
-    ) |>
-    req_body_raw(toJSON(data, auto_unbox = TRUE, na = "null")) |>
+  .svc_req(paste0(table, params)) |>
+    req_headers("Prefer" = "return=representation") |>
+    req_body_raw(.svc_json(data)) |>
     req_method("PATCH") |>
-    req_error(is_error = \(r) FALSE) |>
     req_perform()
 }
+
+sb_svc_delete <- function(table, params) {
+  if (!.svc_filter_ok(params)) {
+    warning(sprintf("sb_svc_delete REFUSED unscoped filter on '%s': '%s'",
+                    table, paste(params, collapse = "")))
+    return(list(status_code = 400L, refused = TRUE))
+  }
+  .svc_req(paste0(table, params)) |> req_method("DELETE") |> req_perform()
+}
+
+.svc_ok <- function(resp) !is.null(resp) && isTRUE(resp$status_code %in% c(200L, 201L, 204L))
 
 sb_insert_one <- function(table, row) {
   resp <- sb_post(table, list(row))
@@ -87,6 +101,46 @@ sb_insert_one <- function(table, row) {
     cat(sprintf("Insert error [%s]: %s\n", table, resp_body_string(resp)))
     NULL
   }
+}
+
+# Delete rows by id in chunks (keeps in.(...) URLs short). TRUE if all chunks ok.
+.svc_delete_ids <- function(table, key, ids) {
+  ids <- unique(as.character(ids)); ids <- ids[!is.na(ids) & nchar(ids) > 0]
+  ok <- TRUE
+  for (grp in split(ids, ceiling(seq_along(ids) / 50))) {
+    r <- tryCatch(sb_svc_delete(table, sprintf("?%s=in.(%s)", key, paste(grp, collapse = ","))),
+                  error = \(e) NULL)
+    if (!.svc_ok(r)) ok <- FALSE
+  }
+  ok
+}
+
+# ── EXERCISE LIBRARY (process-level cache) ────────────────────
+# ~176 rows that only change when a seed script runs. Cached for 10 minutes so
+# swaps and generation don't refetch the whole table every time.
+.exlib_cache <- new.env(parent = emptyenv())
+get_exercise_library <- function(force = FALSE, ttl_s = 600) {
+  fresh <- !force && !is.null(.exlib_cache$data) &&
+    as.numeric(difftime(Sys.time(), .exlib_cache$at, units = "secs")) < ttl_s
+  if (fresh) return(.exlib_cache$data)
+  lib <- sb_get("exercises", "?select=*&order=category,name")
+  if (is.null(lib) || !is.data.frame(lib) || nrow(lib) == 0) {
+    if (!is.null(.exlib_cache$data)) return(.exlib_cache$data)   # stale > nothing
+    stop("Could not fetch exercise library")
+  }
+  .exlib_cache$data <- lib
+  .exlib_cache$at   <- Sys.time()
+  lib
+}
+
+# Difficulty hint from the exercise name — only where it's unambiguous.
+# Shared by the swap modal (labels) and generation (beginner penalty).
+exercise_level <- function(nm) {
+  cn <- tolower(as.character(nm %||% ""))
+  if (grepl("assisted|band", cn)) return("easier")
+  if (grepl("eccentric|nordic|pistol|deficit|weighted|single-leg|single leg|single-arm|single arm|deep|sissy|reverse nordic|copenhagen|depth", cn))
+    return("harder")
+  NA_character_
 }
 
 # ============================================================
@@ -801,8 +855,7 @@ build_ideal_session <- function(goal, split_style, sessions_per_week,
 # 4. ELIGIBLE EXERCISES (filter by equipment)
 # ============================================================
 get_eligible_exercises <- function(user_equipment) {
-  all_ex <- sb_get("exercises", "?select=*&order=category,name")
-  if (is.null(all_ex) || nrow(all_ex) == 0) stop("Could not fetch exercise library")
+  all_ex <- get_exercise_library()
 
   eligible <- all_ex[vapply(seq_len(nrow(all_ex)), function(i) {
     required <- tryCatch(all_ex$equipment_required[[i]], error = \(e) character(0))
@@ -836,10 +889,15 @@ BLOCK_EQUIPMENT_PREF <- list(
 )
 
 # Score: higher is better.
+# Advanced-progression moves that a beginner shouldn't be handed by default
+# (they still appear as swap options, labelled "harder").
+.BEGINNER_HARD_RX <- "nordic|pistol|sissy|copenhagen|depth jump|deficit|weighted|dragon flag|muscle-up"
+
 score_exercise <- function(exercise, slot, block_variant, used_ids,
                            muscle_deficit, goal, pullup_baseline = 0L,
                            prev_block_ids = character(0),
-                           week_used_ids = character(0)) {
+                           week_used_ids = character(0),
+                           difficulty = "intermediate") {
   if (exercise$id %in% used_ids) return(-Inf)
 
   # Determine primary muscles for this exercise
@@ -917,13 +975,22 @@ score_exercise <- function(exercise, slot, block_variant, used_ids,
   if (length(week_used_ids) > 0 && exercise$id %in% week_used_ids)
     variety_pen <- variety_pen + week_w
 
-  base + muscle_score + block_score + baseline_score - variety_pen
+  # Experience: beginners are steered away from advanced progressions (Nordics,
+  # pistols, sissy squats, Copenhagens, deficit/weighted variants) so their
+  # first program isn't full of moves they can't do yet.
+  exp_pen <- 0
+  if (identical(difficulty, "beginner") &&
+      grepl(.BEGINNER_HARD_RX, tolower(as.character(exercise$name %||% ""))))
+    exp_pen <- 1.2
+
+  base + muscle_score + block_score + baseline_score - variety_pen - exp_pen
 }
 
 pick_exercise_scored <- function(exercises, slot, block_variant, used_ids,
                                  muscle_deficit, goal, pullup_baseline,
                                  prev_block_ids = character(0),
-                                 week_used_ids = character(0), rotation = 0L) {
+                                 week_used_ids = character(0), rotation = 0L,
+                                 difficulty = "intermediate") {
   if (is.null(exercises) || nrow(exercises) == 0) return(NULL)
 
   cands <- exercises
@@ -937,7 +1004,7 @@ pick_exercise_scored <- function(exercises, slot, block_variant, used_ids,
   scores <- vapply(seq_len(nrow(cands)), function(i)
     score_exercise(cands[i, ], slot, block_variant, used_ids,
                    muscle_deficit, goal, pullup_baseline,
-                   prev_block_ids, week_used_ids),
+                   prev_block_ids, week_used_ids, difficulty),
     numeric(1))
 
   best <- max(scores)
@@ -1010,13 +1077,18 @@ instantiate_session <- function(slots, exercises, goal, difficulty,
                                 pullup_baseline = 0L,
                                 prev_block_ids = character(0),
                                 week_used_ids = character(0),
-                                session_rotation = 0L) {
+                                session_rotation = 0L,
+                                fixed_picks = list()) {
   used_ids    <- character(0)
   heavy_ex_id <- NULL
   result      <- list()
   order_idx   <- 1L
+  picks       <- list()   # slot key -> exercise id (reused for the rest of the block)
 
   rir <- resolve_rir(block_variant, week_in_block)
+  # Strength: RPE bias +0.5 across the board (as the methodology states) —
+  # heavier relative loading in exchange for the lower volume.
+  if (identical(goal, "strength") && week_in_block != 4L) rir <- max(0, rir - 0.5)
   rpe <- rir_to_rpe(rir)
 
   # Build initial deficit map: how short of weekly target are we per muscle?
@@ -1025,16 +1097,29 @@ instantiate_session <- function(slots, exercises, goal, difficulty,
     muscle_deficit[[m]] <- max(0, weekly_targets[[m]] - (sets_already_scheduled[[m]] %||% 0))
   }
 
-  for (slot in slots) {
+  for (si in seq_along(slots)) {
+    slot     <- slots[[si]]
+    slot_key <- paste(si, slot$label, sep = "|")
+    fixed_id <- fixed_picks[[slot_key]]
+    chosen   <- NULL
     if (isTRUE(slot$reuse_heavy) && !is.null(heavy_ex_id)) {
       chosen <- exercises[exercises$id == heavy_ex_id, ]
-    } else {
+    } else if (!is.null(fixed_id) && !(fixed_id %in% used_ids)) {
+      # Same exercise as week 1 of this block — the methodology promises the
+      # same lifts for all 4 weeks so load can be progressed cleanly. (Re-
+      # scoring every week let the week's volume multiplier flip the ranking.)
+      chosen <- exercises[exercises$id == fixed_id, ]
+    }
+    if (is.null(chosen) || nrow(chosen) == 0) {
       chosen <- pick_exercise_scored(exercises, slot, block_variant,
                                      used_ids, muscle_deficit, goal,
                                      pullup_baseline, prev_block_ids,
-                                     week_used_ids, session_rotation)
+                                     week_used_ids, session_rotation,
+                                     difficulty)
     }
     if (is.null(chosen) || nrow(chosen) == 0) next
+    chosen <- chosen[1, ]
+    picks[[slot_key]] <- chosen$id
     if (slot$role == "heavy") heavy_ex_id <- chosen$id
 
     # Set progression that the athlete actually sees (the old week_mult
@@ -1110,7 +1195,8 @@ instantiate_session <- function(slots, exercises, goal, difficulty,
 
   # used_ids lets the caller accumulate per-week and per-block exercise sets
   # for the variety penalties in score_exercise.
-  list(exercises = result, sets_added = sets_added, used_ids = used_ids)
+  list(exercises = result, sets_added = sets_added, used_ids = used_ids,
+       picks = picks)
 }
 
 # ============================================================
@@ -1169,7 +1255,164 @@ get_split_schedule <- function(split_style, sessions_per_week, goal) {
 }
 
 # ============================================================
-# 9. MAIN: generate_program
+# 9. BUILD PROGRAM ROWS  (pure — no database writes)
+# ============================================================
+# Builds every session for `weeks` in memory: workout fields + exercise rows.
+# Shared by generate_program() and regenerate_remaining_weeks() (they used to
+# carry two copies of this loop), and testable offline (dev_checks.R).
+#
+# Exercises are chosen ONCE per block (the first generated week of the block)
+# and reused for the remaining weeks — only sets / RPE change week to week.
+build_program_rows <- function(goal, difficulty, sessions_per_week, split_style,
+                               session_length_minutes, pullup_baseline,
+                               exercises, weeks = 1:12, start_date = Sys.Date(),
+                               verbose = TRUE) {
+  schedule   <- get_split_schedule(split_style, sessions_per_week, goal)
+  day_offset <- switch(as.character(sessions_per_week),
+                       "2" = c(0L, 3L), "3" = c(0L, 2L, 4L),
+                       "4" = c(0L, 1L, 3L, 4L), c(0L, 2L, 4L))
+  start_date <- as.Date(start_date)
+
+  prev_block_ids     <- character(0)   # exercise ids used in the previous block
+  current_block_ids  <- character(0)   # exercise ids used in the block in progress
+  last_block_variant <- NULL
+  block_picks        <- list()         # session idx -> (slot key -> exercise id)
+  sessions           <- list()
+
+  for (week in weeks) {
+    block_variant <- c("A","B","C")[ceiling(week / 4)]
+    week_in_block <- ((week - 1L) %% 4L) + 1L
+    if (!is.null(last_block_variant) && block_variant != last_block_variant) {
+      prev_block_ids    <- current_block_ids
+      current_block_ids <- character(0)
+      block_picks       <- list()
+    }
+    last_block_variant <- block_variant
+    week_used_ids      <- character(0)
+    if (verbose) cat(sprintf("\n  Week %02d [Block %s %s]", week, block_variant,
+                             BLOCK_PROFILES[[block_variant]]$label))
+
+    week_targets   <- weekly_targets_for_week(goal, difficulty, block_variant, week_in_block)
+    sets_scheduled <- list()
+
+    for (sess_idx in seq_len(schedule$n_sessions)) {
+      slots <- build_ideal_session(goal, split_style, sessions_per_week,
+                                   sess_idx, block_variant, week_in_block,
+                                   pullup_baseline)
+      slots <- trim_to_budget(slots, session_length_minutes)
+      session_rotation <- (match(block_variant, c("A","B","C")) - 1L) * 3L + sess_idx
+      sk <- as.character(sess_idx)
+
+      sess <- instantiate_session(slots, exercises, goal, difficulty,
+                                  block_variant, week_in_block,
+                                  week_targets, sets_scheduled,
+                                  pullup_baseline,
+                                  prev_block_ids   = prev_block_ids,
+                                  week_used_ids    = week_used_ids,
+                                  session_rotation = session_rotation,
+                                  fixed_picks      = block_picks[[sk]] %||% list())
+      new_keys <- setdiff(names(sess$picks), names(block_picks[[sk]] %||% list()))
+      block_picks[[sk]] <- c(block_picks[[sk]] %||% list(), sess$picks[new_keys])
+
+      for (m in names(sess$sets_added))
+        sets_scheduled[[m]] <- (sets_scheduled[[m]] %||% 0) + sess$sets_added[[m]]
+      week_used_ids     <- union(week_used_ids,     sess$used_ids %||% character(0))
+      current_block_ids <- union(current_block_ids, sess$used_ids %||% character(0))
+
+      sched_date <- start_date + ((week - 1L) * 7L) +
+                    day_offset[min(sess_idx, length(day_offset))]
+      sessions[[length(sessions) + 1L]] <- list(
+        workout = list(
+          week_number    = as.integer(week),
+          session_number = as.integer(sess_idx),
+          session_label  = schedule$labels[sess_idx],
+          scheduled_date = as.character(sched_date)
+        ),
+        exercises = lapply(sess$exercises, function(ea) list(
+          exercise_id     = ea$exercise_id,
+          exercise_order  = as.integer(ea$exercise_order),
+          prescribed_sets = as.integer(ea$prescribed_sets),
+          rep_range_low   = as.integer(ea$rep_range_low),
+          rep_range_high  = as.integer(ea$rep_range_high),
+          rpe_target      = ea$rpe_target,
+          rest_seconds    = as.integer(ea$rest_seconds),
+          set_type        = ea$set_type,
+          warmup_sets     = as.integer(ea$warmup_sets),
+          superset_group  = ea$superset_group
+        )),
+        exercise_names = vapply(sess$exercises, \(ea) as.character(ea$exercise_name),
+                                character(1))
+      )
+      if (verbose) cat(".")
+    }
+
+    if (verbose && week_in_block == 2) {
+      cat(sprintf("\n      Week %d volume coverage:", week))
+      for (m in names(week_targets)) {
+        tgt <- week_targets[[m]]
+        if (is.null(tgt) || is.na(tgt) || tgt == 0) next
+        got <- sets_scheduled[[m]] %||% 0
+        marker <- if (got >= tgt) "✓" else if (got >= tgt * 0.7) "~" else "!"
+        cat(sprintf(" %s%s %d/%d", marker, m, got, tgt))
+      }
+    }
+  }
+  sessions
+}
+
+# ============================================================
+# 10. WRITE PROGRAM ROWS  (2 batched requests, all-or-nothing)
+# ============================================================
+# All sessions in ONE insert (Postgres runs a bulk insert as one statement, so
+# it fully succeeds or fully fails), then all exercise rows in ONE insert. The
+# old per-session loop made ~75 sequential calls and silently skipped any
+# session whose insert failed, leaving holes or empty workouts.
+insert_program_rows <- function(program_id, user_id, sessions) {
+  if (length(sessions) == 0) stop("Generation produced no sessions")
+  wrows <- lapply(sessions, function(s)
+    c(list(program_id = program_id, user_id = user_id), s$workout))
+  resp <- sb_post("workouts", wrows, return_rows = TRUE)
+  if (!(resp$status_code %in% c(200, 201)))
+    stop("Couldn't save the sessions (HTTP ", resp$status_code, ")")
+  ins <- fromJSON(resp_body_string(resp), simplifyDataFrame = TRUE)
+  if (!is.data.frame(ins) || nrow(ins) != length(wrows)) {
+    if (is.data.frame(ins)) .svc_delete_ids("workouts", "id", ins$id)
+    stop("Session insert returned an unexpected result")
+  }
+  id_of <- setNames(as.character(ins$id), paste(ins$week_number, ins$session_number))
+
+  ex_rows <- list()
+  for (s in sessions) {
+    wid <- id_of[[paste(s$workout$week_number, s$workout$session_number)]]
+    for (ea in s$exercises) ex_rows[[length(ex_rows) + 1L]] <- c(list(workout_id = wid), ea)
+  }
+  if (length(ex_rows) > 0) {
+    r2 <- sb_post("workout_exercises", ex_rows, return_rows = FALSE)
+    if (!.svc_ok(r2)) {
+      .svc_delete_ids("workouts", "id", ins$id)
+      stop("Couldn't save the exercises (HTTP ", r2$status_code, ")")
+    }
+  }
+  empty <- sum(vapply(sessions, \(s) length(s$exercises) == 0, logical(1)))
+  if (empty > 0) cat(sprintf("\n  WARN: %d session(s) have no exercises (equipment too limited?)\n", empty))
+  list(workout_ids = as.character(ins$id), n_sessions = length(wrows),
+       n_exercises = length(ex_rows))
+}
+
+# Remove a program and everything under it (generation rollback only).
+.rollback_program <- function(program_id) {
+  tryCatch({
+    wk <- sb_get("workouts", paste0("?program_id=eq.", program_id, "&select=id"))
+    if (is.data.frame(wk) && nrow(wk) > 0) {
+      .svc_delete_ids("workout_exercises", "workout_id", wk$id)
+      .svc_delete_ids("workouts", "id", wk$id)
+    }
+    sb_svc_delete("programs", paste0("?id=eq.", program_id))
+  }, error = \(e) cat(sprintf("  Rollback failed: %s\n", conditionMessage(e))))
+}
+
+# ============================================================
+# 11. MAIN: generate_program
 # ============================================================
 generate_program <- function(
     user_id,
@@ -1185,72 +1428,53 @@ generate_program <- function(
     start_date       = Sys.Date(),
     program_name     = NULL
 ) {
-  cat("\n=== CaTrack Program Generator (v2 — Nippard framework) ===\n")
-  cat(sprintf("User:       %s\n", user_id))
-  cat(sprintf("Goal:       %s\n", goal))
-  cat(sprintf("Difficulty: %s\n", difficulty))
-  cat(sprintf("Frequency:  %dx/week\n", sessions_per_week))
-  cat(sprintf("Split:      %s\n", split_style))
-  cat(sprintf("Session:    %d min budget\n", session_length_minutes))
-  if (goal == "pull_up")
-    cat(sprintf("Pull-up baseline: %d strict\n", pullup_baseline))
-  cat(sprintf("Block:      %d (variant %s)\n",
-              block_number, c("A","B","C")[((block_number - 1L) %% 3L) + 1L]))
-  cat(sprintf("Start:      %s\n", start_date))
-  cat("==========================================================\n\n")
+  if (!.is_uuid(as.character(user_id))) stop("invalid user id")
+  cat(sprintf("\n=== CatRack generator: %s / %s / %dx %s / %d min ===\n",
+              goal, difficulty, as.integer(sessions_per_week), split_style,
+              as.integer(session_length_minutes)))
 
-  # ── Running support is full-body only ────────────────────
-  # The concurrent-training evidence is clear: keep lifting low-volume,
-  # full-body, and legs-biased so it complements running instead of
-  # competing with it for recovery. An upper/lower split would double
-  # upper-body volume the runner doesn't need. Force it regardless of
-  # what split the user picked.
-  if (goal == "running_support" && split_style != "full_body") {
-    cat("  [info] running_support forces full_body split\n")
-    split_style <- "full_body"
-  }
+  # Running support is full-body only (concurrent-training evidence: keep
+  # lifting low-volume, full-body and legs-biased so it complements running).
+  if (goal == "running_support" && split_style != "full_body") split_style <- "full_body"
 
-  # ── Equipment ────────────────────────────────────────────
   if (is.null(equipment)) {
     profile <- sb_get("user_profiles",
                       paste0("?id=eq.", user_id, "&select=equipment_available"))
-    equipment <- if (!is.null(profile) && nrow(profile) > 0)
+    equipment <- if (is.data.frame(profile) && nrow(profile) > 0)
       profile$equipment_available[[1]]
     else
       c("dumbbells","bench","cable_machine","lat_pulldown_machine",
         "leg_press_machine","pullup_bar","bodyweight")
   }
 
+  # Build the whole program in memory BEFORE touching the database, so a
+  # generation bug can never leave a half-written program behind.
   exercises <- get_eligible_exercises(equipment)
-  schedule  <- get_split_schedule(split_style, sessions_per_week, goal)
+  sessions  <- build_program_rows(goal, difficulty, as.integer(sessions_per_week),
+                                  split_style, as.integer(session_length_minutes),
+                                  as.integer(pullup_baseline %||% 0L), exercises,
+                                  weeks = 1:12, start_date = start_date)
 
-  # ── Program record ───────────────────────────────────────
-  # Default name is "<display_name>'s Block N — Goal". We always
-  # read the display name fresh from the user's profile so callers
-  # don't have to pass it. Falls back to goal/split label if no
-  # profile name exists yet.
+  # Default name is "<display_name>'s Block N — Goal", read fresh from the
+  # profile. Falls back to a goal/split label if no name exists yet.
   if (is.null(program_name)) {
     goal_label <- tools::toTitleCase(gsub("_", " ", goal))
     nm <- tryCatch({
-      prof <- sb_get("user_profiles",
-                     paste0("?id=eq.", user_id, "&select=display_name"))
-      if (!is.null(prof) && nrow(prof) > 0)
-        trimws(as.character(prof$display_name[[1]] %||% ""))
-      else ""
+      prof <- sb_get("user_profiles", paste0("?id=eq.", user_id, "&select=display_name"))
+      if (is.data.frame(prof) && nrow(prof) > 0)
+        trimws(as.character(prof$display_name[[1]] %||% "")) else ""
     }, error = \(e) "")
     if (nchar(nm) > 0 && nm != "NA") {
-      # Strip trailing apostrophe-s if the user's name already ends in 's
       possessive <- if (substr(nm, nchar(nm), nchar(nm)) %in% c("s", "S"))
                       paste0(nm, "'") else paste0(nm, "'s")
-      program_name <- sprintf("%s Block %d — %s",
-                              possessive, block_number, goal_label)
+      program_name <- sprintf("%s Block %d — %s", possessive, block_number, goal_label)
     } else {
       split_label  <- tools::toTitleCase(gsub("_", " ", split_style))
       program_name <- sprintf("%s %s — Block %d", goal_label, split_label, block_number)
     }
   }
 
-  program_row <- list(
+  program_id <- sb_insert_one("programs", list(
     user_id           = user_id,
     name              = program_name,
     goal              = goal,
@@ -1263,197 +1487,44 @@ generate_program <- function(
     total_weeks       = 12L,
     start_date        = as.character(start_date),
     is_active         = TRUE
-  )
-
-  program_id <- sb_insert_one("programs", program_row)
+  ))
   if (is.null(program_id)) stop("Failed to create program record")
-  cat(sprintf("\nProgram created: %s\n", program_id))
 
-  # Anything past this point that throws would leave a stub program row
-  # with no workouts attached. Wrap the generation loop so we delete the
-  # orphan record on failure instead of leaving it for the user.
-  total_sessions <- 0L; total_exercises <- 0L
-  cleanup_on_fail <- function(e) {
-    cat(sprintf("\n  ERROR during generation: %s\n", conditionMessage(e)))
-    cat("  Rolling back partial program...\n")
-    tryCatch({
-      # Best-effort cascade — orphaned set_logs / exercises shouldn't
-      # happen since we delete before any logs can be written, but be
-      # thorough in case the user retries quickly.
-      wkts <- sb_get("workouts",
-                     paste0("?program_id=eq.", program_id, "&select=id"))
-      if (!is.null(wkts) && nrow(wkts) > 0) {
-        wid_list <- paste0("(", paste(wkts$id, collapse = ","), ")")
-        request(paste0(SUPABASE_URL, "/rest/v1/workout_exercises?workout_id=in.", wid_list)) |>
-          req_headers("apikey" = SUPABASE_SERVICE_KEY,
-                      "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY)) |>
-          req_method("DELETE") |>
-          req_error(is_error = \(r) FALSE) |>
-          req_perform()
-        request(paste0(SUPABASE_URL, "/rest/v1/workouts?program_id=eq.", program_id)) |>
-          req_headers("apikey" = SUPABASE_SERVICE_KEY,
-                      "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY)) |>
-          req_method("DELETE") |>
-          req_error(is_error = \(r) FALSE) |>
-          req_perform()
-      }
-      request(paste0(SUPABASE_URL, "/rest/v1/programs?id=eq.", program_id)) |>
-        req_headers("apikey" = SUPABASE_SERVICE_KEY,
-                    "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY)) |>
-        req_method("DELETE") |>
-        req_error(is_error = \(r) FALSE) |>
-        req_perform()
-    }, error = \(ce) cat(sprintf("  Cleanup also failed: %s\n", conditionMessage(ce))))
-    stop(conditionMessage(e), call. = FALSE)
-  }
+  res <- tryCatch(insert_program_rows(program_id, user_id, sessions),
+                  error = function(e) {
+                    cat(sprintf("\n  ERROR: %s — rolling back\n", conditionMessage(e)))
+                    .rollback_program(program_id)
+                    stop(conditionMessage(e), call. = FALSE)
+                  })
 
-  tryCatch({
+  # Only now — with the new program fully written — retire the old active one.
+  # (Onboarding used to do this BEFORE generating, so a failure left the user
+  # with no active program at all.)
+  tryCatch(
+    sb_patch("programs",
+             sprintf("?user_id=eq.%s&is_active=eq.true&id=neq.%s", user_id, program_id),
+             list(is_active = FALSE)),
+    error = \(e) cat("  WARN: couldn't deactivate the previous program\n"))
 
-  # Variety state (see score_exercise variety penalties + pick rotation)
-  prev_block_ids     <- character(0)   # exercise ids used in the previous block
-  current_block_ids  <- character(0)   # exercise ids used in the block in progress
-  last_block_variant <- NULL
-
-  for (week in 1:12) {
-    block_variant <- c("A","B","C")[ceiling(week / 4)]
-    week_in_block <- ((week - 1) %% 4) + 1
-
-    # Roll block-variety state at each block boundary; reset week-variety
-    # state every week.
-    if (!is.null(last_block_variant) && block_variant != last_block_variant) {
-      prev_block_ids    <- current_block_ids
-      current_block_ids <- character(0)
-    }
-    last_block_variant <- block_variant
-    week_used_ids      <- character(0)
-
-    cat(sprintf("\n  Week %02d [Block %s %s]",
-                week, block_variant,
-                BLOCK_PROFILES[[block_variant]]$label))
-
-    # Weekly targets for this week (block × week-in-block modifiers applied)
-    week_targets <- weekly_targets_for_week(goal, difficulty, block_variant, week_in_block)
-    sets_scheduled <- list()  # accumulates as we add sessions
-
-    for (sess_idx in seq_len(schedule$n_sessions)) {
-      session_label <- schedule$labels[sess_idx]
-
-      # Build ideal slot list, then trim to budget
-      slots <- build_ideal_session(goal, split_style, sessions_per_week,
-                                   sess_idx, block_variant, week_in_block,
-                                   pullup_baseline)
-      slots <- trim_to_budget(slots, session_length_minutes)
-
-      # Scheduled date — sessions spaced evenly across the week
-      day_offset <- switch(as.character(sessions_per_week),
-        "2" = c(0L, 3L),
-        "3" = c(0L, 2L, 4L),
-        "4" = c(0L, 1L, 3L, 4L),
-        c(0L, 2L, 4L)
-      )
-      sched_date <- start_date + ((week - 1) * 7L) + day_offset[sess_idx]
-
-      workout_row <- list(
-        program_id     = program_id,
-        user_id        = user_id,
-        week_number    = as.integer(week),
-        session_number = as.integer(sess_idx),
-        session_label  = session_label,
-        scheduled_date = as.character(sched_date)
-      )
-      workout_id <- sb_insert_one("workouts", workout_row)
-      if (is.null(workout_id)) { cat("\n    WARN: workout insert failed\n"); next }
-
-      # Rotation seed varies by block and session so tied-score picks differ.
-      session_rotation <- (match(block_variant, c("A","B","C")) - 1L) * 3L + sess_idx
-
-      sess <- instantiate_session(slots, exercises, goal, difficulty,
-                                  block_variant, week_in_block,
-                                  week_targets, sets_scheduled,
-                                  pullup_baseline,
-                                  prev_block_ids   = prev_block_ids,
-                                  week_used_ids    = week_used_ids,
-                                  session_rotation = session_rotation)
-
-      # Carry sets forward so later sessions know what's already covered
-      for (m in names(sess$sets_added))
-        sets_scheduled[[m]] <- (sets_scheduled[[m]] %||% 0) + sess$sets_added[[m]]
-
-      # Accumulate exercise ids for the variety penalties
-      week_used_ids     <- union(week_used_ids,     sess$used_ids %||% character(0))
-      current_block_ids <- union(current_block_ids, sess$used_ids %||% character(0))
-
-      # Write workout_exercises rows
-      if (length(sess$exercises) > 0) {
-        ex_rows <- lapply(sess$exercises, function(ea) {
-          list(
-            workout_id      = workout_id,
-            exercise_id     = ea$exercise_id,
-            exercise_order  = as.integer(ea$exercise_order),
-            prescribed_sets = as.integer(ea$prescribed_sets),
-            rep_range_low   = as.integer(ea$rep_range_low),
-            rep_range_high  = as.integer(ea$rep_range_high),
-            rpe_target      = ea$rpe_target,
-            rest_seconds    = as.integer(ea$rest_seconds),
-            set_type        = ea$set_type,
-            warmup_sets     = as.integer(ea$warmup_sets),
-            superset_group  = ea$superset_group
-          )
-        })
-        resp <- sb_post("workout_exercises", ex_rows)
-        if (resp$status_code %in% c(200, 201)) {
-          total_exercises <- total_exercises + length(sess$exercises)
-        } else {
-          cat(sprintf("\n    WARN: exercise insert failed: %s\n",
-                      resp_body_string(resp)))
-        }
-      }
-
-      total_sessions <- total_sessions + 1L
-      cat(".")
-    }
-
-    # Volume coverage report at week's end (just to console for now)
-    if (week_in_block == 2) {
-      cat(sprintf("\n      Week %d volume coverage:", week))
-      for (m in names(week_targets)) {
-        tgt <- week_targets[[m]]
-        if (is.null(tgt) || is.na(tgt) || tgt == 0) next
-        got <- sets_scheduled[[m]] %||% 0
-        if (is.na(got)) got <- 0
-        marker <- if (got >= tgt) "✓" else
-                  if (got >= tgt * 0.7) "~" else "!"
-        cat(sprintf(" %s%s %d/%d", marker, m, got, week_targets[[m]]))
-      }
-    }
-  }
-
-  }, error = cleanup_on_fail)
-  # end tryCatch wrapping the per-week generation loop
-
-  cat("\n\nDone!\n")
-  cat(sprintf("  Program ID:  %s\n", program_id))
-  cat(sprintf("  Sessions:    %d\n", total_sessions))
-  cat(sprintf("  Exercises:   %d prescriptions written\n", total_exercises))
-
-  cat("\n── Week 1 Preview ──────────────────────────────────\n")
-  tryCatch(preview_program(program_id, week = 1),
-           error = \(e) cat(sprintf("Preview error (non-fatal): %s\n",
-                                    conditionMessage(e))))
-
+  cat(sprintf("\n\nDone: program %s — %d sessions, %d exercise prescriptions.\n",
+              program_id, res$n_sessions, res$n_exercises))
   invisible(program_id)
 }
 
 # ============================================================
-# 9b. REGENERATE REMAINING WEEKS of an existing program
+# 12. REGENERATE REMAINING WEEKS of an existing program
 # ============================================================
-# Use when the user changes equipment, frequency, or split mid-program.
-# Preserves completed (or in-progress) past weeks and rebuilds weeks
-# >= from_week with the new settings. The program record itself stays
-# active — only its `equipment_snapshot` / `sessions_per_week` /
-# `split_style` get updated. Same Block N, same start date, same name.
+# Used when the user changes equipment or frequency mid-program. Rebuilds only
+# weeks that have NO completed session and NO logged set — the first such week
+# after the last week with any activity — so nothing you've done is ever
+# touched. (The old version started at the CALENDAR week and deleted every
+# workout + set log from there, destroying sessions already done this week.)
 #
-# from_week: integer 1-12. If NULL, defaults to the week containing today.
+# New rows are written FIRST and the old future rows removed only after that
+# succeeds, so a failure leaves either the old weeks or the new ones — never a
+# hole. Custom / imported programs are refused.
+#
+# Returns invisible(list(from_week, sessions)).
 regenerate_remaining_weeks <- function(
     program_id,
     user_id,
@@ -1462,86 +1533,94 @@ regenerate_remaining_weeks <- function(
     new_sessions_per_week  = NULL,
     new_split_style        = NULL
 ) {
+  if (!.is_uuid(as.character(program_id)) || !.is_uuid(as.character(user_id)))
+    stop("invalid program or user id")
   prog <- sb_get("programs", paste0("?id=eq.", program_id))
-  if (is.null(prog) || nrow(prog) == 0)
-    stop("Program ", program_id, " not found")
+  if (!is.data.frame(prog) || nrow(prog) == 0) stop("Program not found")
   prog <- prog[1, ]
+  # The service key bypasses RLS, so check ownership explicitly.
+  if (!identical(as.character(prog$user_id), as.character(user_id)))
+    stop("Program doesn't belong to this user")
+  if (is_custom_program(prog))
+    stop("This is a custom (imported) program, so it can't be rebuilt automatically.")
 
   goal       <- as.character(prog$goal)
   difficulty <- as.character(prog$difficulty)
-  sessions_per_week <- if (!is.null(new_sessions_per_week))
-                        as.integer(new_sessions_per_week)
-                      else as.integer(prog$sessions_per_week)
-  split_style <- if (!is.null(new_split_style)) new_split_style
-                 else as.character(prog$split_style)
+  sessions_per_week <- as.integer(new_sessions_per_week %||% prog$sessions_per_week)
+  split_style <- as.character(new_split_style %||% prog$split_style)
+  if (goal == "running_support") split_style <- "full_body"
   session_length_minutes <- as.integer(prog$session_length_minutes %||% 45L)
   pullup_baseline <- tryCatch({
-    p <- sb_get("user_profiles",
-                paste0("?id=eq.", user_id, "&select=pullup_baseline"))
-    if (!is.null(p) && nrow(p) > 0) as.integer(p$pullup_baseline %||% 0L) else 0L
+    p <- sb_get("user_profiles", paste0("?id=eq.", user_id, "&select=pullup_baseline"))
+    if (is.data.frame(p) && nrow(p) > 0) as.integer(p$pullup_baseline %||% 0L) else 0L
   }, error = \(e) 0L)
   start_date <- tryCatch(as.Date(prog$start_date), error = \(e) Sys.Date())
-  equipment  <- if (!is.null(new_equipment)) new_equipment
-                else tryCatch(prog$equipment_snapshot[[1]],
-                              error = \(e) character(0))
+  equipment  <- new_equipment %||% tryCatch(prog$equipment_snapshot[[1]], error = \(e) character(0))
 
-  if (is.null(from_week)) {
-    from_week <- max(1L,
-      as.integer(floor(as.numeric(Sys.Date() - start_date) / 7)) + 1L)
-  }
-  if (from_week > 12L) {
-    cat("Program already past week 12 — nothing to regenerate.\n")
-    return(invisible(NULL))
-  }
-
-  cat(sprintf("\n=== Regenerating weeks %d-12 of program %s ===\n",
-              from_week, program_id))
-  cat(sprintf("  New equipment: %s\n",
-              if (!is.null(new_equipment)) paste(equipment, collapse = ", ")
-              else "(unchanged)"))
-  cat(sprintf("  New frequency: %s\n",
-              if (!is.null(new_sessions_per_week))
-                paste0(sessions_per_week, "x/wk") else "(unchanged)"))
-  cat(sprintf("  New split:     %s\n",
-              if (!is.null(new_split_style)) split_style else "(unchanged)"))
-
-  # ── 1. Delete future workouts (and their exercises + set logs) ──
-  future_wkts <- sb_get("workouts",
-    sprintf("?program_id=eq.%s&week_number=gte.%d&select=id",
-            program_id, from_week))
-  if (!is.null(future_wkts) && nrow(future_wkts) > 0) {
-    wid_list <- paste0("(", paste(future_wkts$id, collapse = ","), ")")
-    we_rows <- sb_get("workout_exercises",
-                      paste0("?workout_id=in.", wid_list, "&select=id"))
-    if (!is.null(we_rows) && nrow(we_rows) > 0) {
-      we_list <- paste0("(", paste(we_rows$id, collapse = ","), ")")
-      request(paste0(SUPABASE_URL,
-                     "/rest/v1/workout_set_logs?workout_exercise_id=in.",
-                     we_list)) |>
-        req_headers("apikey" = SUPABASE_SERVICE_KEY,
-                    "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY)) |>
-        req_method("DELETE") |>
-        req_error(is_error = \(r) FALSE) |>
-        req_perform()
+  # ── 1. Which weeks have activity? (fail closed: if we can't check, stop) ──
+  wk <- sb_get("workouts", sprintf("?program_id=eq.%s&select=id,week_number,completed_at",
+                                   program_id))
+  if (is.null(wk)) stop("Couldn't read the program's sessions — nothing was changed.")
+  wk <- if (is.data.frame(wk)) wk else data.frame(id = character(0), week_number = integer(0))
+  active_weeks <- integer(0)
+  if (nrow(wk) > 0) {
+    done <- vapply(seq_len(nrow(wk)), \(i) is_done_value(wk$completed_at[i]), logical(1))
+    active_weeks <- as.integer(wk$week_number[done])
+    wes <- sb_get("workout_exercises", sprintf("?workout_id=in.(%s)&select=id,workout_id",
+                                               paste(wk$id, collapse = ",")))
+    if (is.null(wes)) stop("Couldn't read the program's exercises — nothing was changed.")
+    if (is.data.frame(wes) && nrow(wes) > 0) {
+      logged <- character(0)
+      for (grp in split(wes$id, ceiling(seq_along(wes$id) / 50))) {
+        lg <- sb_get("workout_set_logs",
+                     sprintf("?workout_exercise_id=in.(%s)&select=workout_exercise_id",
+                             paste(grp, collapse = ",")))
+        if (is.null(lg)) stop("Couldn't check for logged sets — nothing was changed.")
+        if (is.data.frame(lg) && nrow(lg) > 0) logged <- c(logged, lg$workout_exercise_id)
+      }
+      logged_wids  <- unique(wes$workout_id[wes$id %in% logged])
+      active_weeks <- c(active_weeks, as.integer(wk$week_number[wk$id %in% logged_wids]))
     }
-    request(paste0(SUPABASE_URL,
-                   "/rest/v1/workout_exercises?workout_id=in.", wid_list)) |>
-      req_headers("apikey" = SUPABASE_SERVICE_KEY,
-                  "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY)) |>
-      req_method("DELETE") |>
-      req_error(is_error = \(r) FALSE) |>
-      req_perform()
-    request(paste0(SUPABASE_URL,
-                   "/rest/v1/workouts?program_id=eq.", program_id,
-                   "&week_number=gte.", from_week)) |>
-      req_headers("apikey" = SUPABASE_SERVICE_KEY,
-                  "Authorization" = paste("Bearer", SUPABASE_SERVICE_KEY)) |>
-      req_method("DELETE") |>
-      req_error(is_error = \(r) FALSE) |>
-      req_perform()
+  }
+  safe_from <- if (length(active_weeks) > 0) max(active_weeks, na.rm = TRUE) + 1L else 1L
+  from_week <- max(safe_from, as.integer(from_week %||% 1L))
+  if (from_week > 12L) {
+    cat("Every week already has activity — nothing to regenerate.\n")
+    return(invisible(list(from_week = from_week, sessions = 0L)))
+  }
+  old_ids <- as.character(wk$id[as.integer(wk$week_number) >= from_week])
+  cat(sprintf("\n=== Regenerating weeks %d-12 of program %s ===\n", from_week, program_id))
+
+  # ── 2. Build + write the new weeks ──
+  exercises <- get_eligible_exercises(equipment)
+  sessions  <- build_program_rows(goal, difficulty, sessions_per_week, split_style,
+                                  session_length_minutes, pullup_baseline, exercises,
+                                  weeks = from_week:12, start_date = start_date)
+  res <- insert_program_rows(program_id, user_id, sessions)
+
+  # ── 3. Remove the old (activity-free) future weeks ──
+  ok <- TRUE
+  if (length(old_ids) > 0) {
+    old_we <- sb_get("workout_exercises", sprintf("?workout_id=in.(%s)&select=id",
+                                                  paste(old_ids, collapse = ",")))
+    if (is.null(old_we)) ok <- FALSE
+    else if (is.data.frame(old_we) && nrow(old_we) > 0) {
+      ok <- .svc_delete_ids("exercise_swaps", "workout_exercise_id", old_we$id) && ok
+      ok <- .svc_delete_ids("workout_exercises", "id", old_we$id) && ok
+    }
+    if (ok) ok <- .svc_delete_ids("workouts", "id", old_ids)
+  }
+  if (!ok) {
+    # Roll the NEW rows back so the program isn't doubled up.
+    new_we <- sb_get("workout_exercises", sprintf("?workout_id=in.(%s)&select=id",
+                                                  paste(res$workout_ids, collapse = ",")))
+    if (is.data.frame(new_we) && nrow(new_we) > 0)
+      .svc_delete_ids("workout_exercises", "id", new_we$id)
+    .svc_delete_ids("workouts", "id", res$workout_ids)
+    stop("Couldn't replace the old sessions — your program was left as it was.")
   }
 
-  # ── 2. Update the program record with whatever changed ──
+  # ── 4. Record what changed on the program ──
   patch_fields <- list()
   if (!is.null(new_equipment))         patch_fields$equipment_snapshot <- I(equipment)
   if (!is.null(new_sessions_per_week)) patch_fields$sessions_per_week  <- as.integer(sessions_per_week)
@@ -1549,199 +1628,33 @@ regenerate_remaining_weeks <- function(
   if (length(patch_fields) > 0)
     sb_patch("programs", paste0("?id=eq.", program_id), patch_fields)
 
-  # ── 3. Re-run the per-week loop for from_week:12 ──
-  exercises <- get_eligible_exercises(equipment)
-  schedule  <- get_split_schedule(split_style, sessions_per_week, goal)
-
-  total_sessions <- 0L; total_exercises <- 0L
-
-  # Variety state (matches generate_program). prev_block_ids starts empty —
-  # the first regenerated block has no prior-block set to avoid, which is
-  # fine; block boundaries within the regenerated range still rotate.
-  prev_block_ids     <- character(0)
-  current_block_ids  <- character(0)
-  last_block_variant <- NULL
-
-  for (week in from_week:12) {
-    block_variant <- c("A","B","C")[ceiling(week / 4)]
-    week_in_block <- ((week - 1) %% 4) + 1
-
-    if (!is.null(last_block_variant) && block_variant != last_block_variant) {
-      prev_block_ids    <- current_block_ids
-      current_block_ids <- character(0)
-    }
-    last_block_variant <- block_variant
-    week_used_ids      <- character(0)
-
-    cat(sprintf("\n  Week %02d [Block %s %s]",
-                week, block_variant,
-                BLOCK_PROFILES[[block_variant]]$label))
-
-    week_targets <- weekly_targets_for_week(goal, difficulty,
-                                            block_variant, week_in_block)
-    sets_scheduled <- list()
-
-    for (sess_idx in seq_len(schedule$n_sessions)) {
-      session_label <- schedule$labels[sess_idx]
-      slots <- build_ideal_session(goal, split_style, sessions_per_week,
-                                   sess_idx, block_variant, week_in_block,
-                                   pullup_baseline)
-      slots <- trim_to_budget(slots, session_length_minutes)
-
-      day_offset <- switch(as.character(sessions_per_week),
-        "2" = c(0L, 3L),
-        "3" = c(0L, 2L, 4L),
-        "4" = c(0L, 1L, 3L, 4L),
-        c(0L, 2L, 4L)
-      )
-      sched_date <- start_date + ((week - 1) * 7L) + day_offset[sess_idx]
-
-      workout_row <- list(
-        program_id     = program_id,
-        user_id        = user_id,
-        week_number    = as.integer(week),
-        session_number = as.integer(sess_idx),
-        session_label  = session_label,
-        scheduled_date = as.character(sched_date)
-      )
-      workout_id <- sb_insert_one("workouts", workout_row)
-      if (is.null(workout_id)) { cat("\n    WARN: workout insert failed\n"); next }
-
-      session_rotation <- (match(block_variant, c("A","B","C")) - 1L) * 3L + sess_idx
-
-      sess <- instantiate_session(slots, exercises, goal, difficulty,
-                                  block_variant, week_in_block,
-                                  week_targets, sets_scheduled,
-                                  pullup_baseline,
-                                  prev_block_ids   = prev_block_ids,
-                                  week_used_ids    = week_used_ids,
-                                  session_rotation = session_rotation)
-
-      for (m in names(sess$sets_added))
-        sets_scheduled[[m]] <- (sets_scheduled[[m]] %||% 0) + sess$sets_added[[m]]
-
-      week_used_ids     <- union(week_used_ids,     sess$used_ids %||% character(0))
-      current_block_ids <- union(current_block_ids, sess$used_ids %||% character(0))
-
-      if (length(sess$exercises) > 0) {
-        ex_rows <- lapply(sess$exercises, function(ea) {
-          list(
-            workout_id      = workout_id,
-            exercise_id     = ea$exercise_id,
-            exercise_order  = as.integer(ea$exercise_order),
-            prescribed_sets = as.integer(ea$prescribed_sets),
-            rep_range_low   = as.integer(ea$rep_range_low),
-            rep_range_high  = as.integer(ea$rep_range_high),
-            rpe_target      = ea$rpe_target,
-            rest_seconds    = as.integer(ea$rest_seconds),
-            set_type        = ea$set_type,
-            warmup_sets     = as.integer(ea$warmup_sets),
-            superset_group  = ea$superset_group
-          )
-        })
-        resp <- sb_post("workout_exercises", ex_rows)
-        if (resp$status_code %in% c(200, 201))
-          total_exercises <- total_exercises + length(sess$exercises)
-      }
-
-      total_sessions <- total_sessions + 1L
-      cat(".")
-    }
-  }
-
-  cat(sprintf("\n\nRegenerated %d sessions, %d exercises.\n",
-              total_sessions, total_exercises))
-  invisible(program_id)
+  cat(sprintf("\nRegenerated weeks %d-12: %d sessions, %d exercises.\n",
+              from_week, res$n_sessions, res$n_exercises))
+  invisible(list(from_week = from_week, sessions = res$n_sessions))
 }
 
 # ============================================================
-# 10. PREVIEW: print a week of the generated program
+# 13. PREVIEW (dev console helper — not called by the app)
 # ============================================================
 preview_program <- function(program_id, week = 1) {
   workouts <- sb_get("workouts",
-    sprintf("?program_id=eq.%s&week_number=eq.%d&order=session_number",
-            program_id, week))
-  if (is.null(workouts) || nrow(workouts) == 0) {
+    sprintf("?program_id=eq.%s&week_number=eq.%d&order=session_number", program_id, week))
+  if (!is.data.frame(workouts) || nrow(workouts) == 0) {
     cat("No workouts found for this week.\n"); return(invisible(NULL))
   }
-
   for (i in seq_len(nrow(workouts))) {
     wo <- workouts[i, ]
     cat(sprintf("\n  %s (%s)\n", wo$session_label, wo$scheduled_date))
-
     ex_list <- sb_get("workout_exercises",
-      sprintf("?workout_id=eq.%s&select=*,exercises(name,category)&order=exercise_order",
-              wo$id))
-    if (!is.null(ex_list) && nrow(ex_list) > 0) {
+      sprintf("?workout_id=eq.%s&select=*,exercises(name,category)&order=exercise_order", wo$id))
+    if (is.data.frame(ex_list) && nrow(ex_list) > 0) {
       for (j in seq_len(nrow(ex_list))) {
         e <- ex_list[j, ]
-        ss <- if (!is.null(e$superset_group) && !is.na(e$superset_group))
-                sprintf("[%s] ", e$superset_group) else "    "
-        wu <- if (e$warmup_sets > 0) sprintf(" (+%dWU)", e$warmup_sets) else ""
-        cat(sprintf("  %d. %s%s%s — %dx %d-%d @ RPE %.1f\n",
-                    e$exercise_order, ss, e$exercises$name, wu,
-                    e$prescribed_sets, e$rep_range_low, e$rep_range_high,
-                    e$rpe_target))
+        cat(sprintf("  %d. %s — %dx %d-%d @ RPE %.1f\n", e$exercise_order,
+                    e$exercises$name, e$prescribed_sets, e$rep_range_low,
+                    e$rep_range_high, e$rpe_target))
       }
     }
   }
   invisible(NULL)
-}
-
-# ============================================================
-# 11. REGENERATE FROM WEEK: swap a single exercise forward
-# ============================================================
-regenerate_from_week <- function(program_id, user_id, from_week,
-                                 swapped_exercise_id, replacement_exercise_id) {
-  .is_uuid <- function(x) is.character(x) && length(x) == 1 && !is.na(x) &&
-    grepl("^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$", x)
-
-  # SAFETY: bail out unless every id is a real UUID and from_week is a sane
-  # week. Without this, a NULL/NA id during a reconnect could widen the scope
-  # of the block-swap PATCH loop (the 2026-09-17 corruption).
-  if (!.is_uuid(program_id) || !.is_uuid(swapped_exercise_id) ||
-      !.is_uuid(replacement_exercise_id)) {
-    cat("regenerate_from_week: invalid id(s), aborting (no changes made).\n")
-    return(invisible(NULL))
-  }
-  from_week <- suppressWarnings(as.integer(from_week))
-  if (is.na(from_week) || from_week < 1L || from_week > 12L) {
-    cat("regenerate_from_week: bad from_week, aborting (no changes made).\n")
-    return(invisible(NULL))
-  }
-  if (identical(swapped_exercise_id, replacement_exercise_id)) {
-    cat("regenerate_from_week: swap == replacement, nothing to do.\n")
-    return(invisible(NULL))
-  }
-
-  future_wkts <- sb_get("workouts",
-    sprintf("?program_id=eq.%s&week_number=gte.%d&select=id",
-            program_id, from_week))
-  if (is.null(future_wkts) || nrow(future_wkts) == 0) {
-    cat("No future workouts to update.\n"); return(invisible(NULL))
-  }
-  future_we <- sb_get("workout_exercises",
-    sprintf("?workout_id=in.(%s)&exercise_id=eq.%s",
-            paste(future_wkts$id, collapse = ","),
-            swapped_exercise_id))
-  if (is.null(future_we) || nrow(future_we) == 0) {
-    cat("No future instances of this exercise.\n"); return(invisible(NULL))
-  }
-  # SAFETY: one exercise across a 12-week block is a couple dozen rows at most.
-  # A count this large means a filter collapsed — refuse rather than corrupt.
-  if (nrow(future_we) > 60L) {
-    cat(sprintf("regenerate_from_week: refusing to patch %d rows (sanity cap); ",
-                nrow(future_we)))
-    cat("scope looks wrong, aborting (no changes made).\n")
-    return(invisible(NULL))
-  }
-  patched <- 0L
-  for (we_id in future_we$id) {
-    if (!.is_uuid(we_id)) next
-    r <- sb_patch("workout_exercises", sprintf("?id=eq.%s", we_id),
-                  list(exercise_id = replacement_exercise_id, is_swapped = TRUE))
-    if (isTRUE(r$status_code %in% c(200L, 204L))) patched <- patched + 1L
-  }
-  cat(sprintf("Updated %d future sessions.\n", patched))
-  invisible(patched)
 }

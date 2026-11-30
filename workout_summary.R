@@ -38,12 +38,18 @@ workout_summary_ui <- function(summary_data, program = NULL) {
   pct_complete <- if (total_prescribed > 0)
     round(100 * total_logged / total_prescribed) else 0L
 
+  # Volume (lbs × reps) only for rep-based work — carries and isometric holds
+  # log SECONDS in the reps field, which inflated the total.
+  rep_we_ids <- if (!is.null(exercises) && nrow(exercises) > 0)
+    as.character(exercises$id[is_rep_based(exercises$set_type %||% NA)]) else character(0)
+  set_volume <- function(logs) sum(vapply(Filter(Negate(is.null), logs), function(log) {
+    w <- suppressWarnings(as.numeric(log$weight_lbs %||% 0))
+    r <- suppressWarnings(as.integer(log$reps_completed %||% 0))
+    if (length(w) == 0 || length(r) == 0 || is.na(w) || is.na(r)) 0 else w * r
+  }, numeric(1)))
   total_volume <- tryCatch(
-    sum(sapply(unlist(set_logs, recursive = FALSE), function(log) {
-      w <- as.numeric(log$weight_lbs %||% 0)
-      r <- as.integer(log$reps_completed %||% 0)
-      if (is.na(w) || is.na(r)) 0 else w * r
-    }), na.rm = TRUE),
+    sum(vapply(intersect(names(set_logs), rep_we_ids),
+               function(id) set_volume(set_logs[[id]]), numeric(1))),
     error = \(e) 0)
 
   duration_str <- tryCatch({
@@ -70,13 +76,8 @@ workout_summary_ui <- function(summary_data, program = NULL) {
       n_done   <- length(we_logs)
       ex_name  <- tryCatch(we$exercises$name, error = \(e) paste("Exercise", i))
 
-      ex_vol <- tryCatch(
-        sum(sapply(we_logs, function(l) {
-          w <- as.numeric(l$weight_lbs %||% 0)
-          r <- as.integer(l$reps_completed %||% 0)
-          if (is.na(w) || is.na(r)) 0 else w * r
-        }), na.rm = TRUE),
-        error = \(e) 0)
+      ex_vol <- if (isTRUE(is_rep_based(we$set_type %||% NA)))
+        tryCatch(set_volume(we_logs), error = \(e) 0) else 0
 
       best_set <- tryCatch({
         weights <- sapply(we_logs, \(l) as.numeric(l$weight_lbs %||% 0))
@@ -202,6 +203,9 @@ workout_summary_ui <- function(summary_data, program = NULL) {
         div(class = "ct-section-title", "SESSION NOTES"),
         tags$textarea(
           id          = "summary_session_notes",
+          # Save when the box loses focus too — notes used to be saved only by
+          # the Done button, so leaving via the bottom nav lost them.
+          onchange    = "Shiny.setInputValue('summary_notes_changed', this.value, {priority:'event'})",
           placeholder = "How did this feel? Any PRs, pain points, weight adjustments...",
           style       = paste0(
             "background:#0d0d0d; border:1px solid #1e1e1e; color:#ccc;",
@@ -229,18 +233,32 @@ workout_summary_ui <- function(summary_data, program = NULL) {
 # ── Summary server ────────────────────────────────────────────
 setup_summary_server <- function(input, output, session, rv) {
 
-  observeEvent(input$dismiss_summary, {
-    # Save notes if user typed anything
-    notes <- trimws(input$summary_session_notes %||% "")
-    if (nchar(notes) > 0 && !is.null(rv$summary_data$workout_id)) {
-      tryCatch(
-        sb_update("workouts",
-                  sprintf("?id=eq.%s", rv$summary_data$workout_id),
-                  list(session_notes = notes),
-                  token = rv$token),
-        error = \(e) message("Summary note save error: ", e$message))
-    }
+  # Save session notes if they changed (an emptied box clears them). The
+  # last-saved text is tracked OUTSIDE rv on purpose: touching rv$summary_data
+  # would re-render the page mid-tap and swallow the "Done" click.
+  saved_notes <- new.env(parent = emptyenv())
+  save_summary_notes <- function(raw) {
+    wid <- isolate(rv$summary_data$workout_id)
+    if (is.null(wid) || is.null(raw)) return(invisible(FALSE))
+    notes <- trimws(as.character(raw))
+    prev  <- saved_notes[[wid]] %||%
+      trimws(as.character(isolate(rv$summary_data$notes) %||% ""))
+    if (identical(notes, prev)) return(invisible(TRUE))
+    ok <- sb_ok(tryCatch(
+      sb_update("workouts", sprintf("?id=eq.%s", wid),
+                list(session_notes = if (nchar(notes) > 0) notes else NULL),
+                token = rv$token),
+      error = \(e) { message("Summary note save error: ", e$message); NULL }))
+    if (ok) saved_notes[[wid]] <- notes
+    invisible(ok)
+  }
 
+  observeEvent(input$summary_notes_changed, {
+    save_summary_notes(input$summary_notes_changed)
+  })
+
+  observeEvent(input$dismiss_summary, {
+    save_summary_notes(input$summary_session_notes)
     rv$summary_data <- NULL
     rv$page         <- "dashboard"
     rv$nav_tab      <- "dashboard"
@@ -272,23 +290,8 @@ setup_summary_server <- function(input, output, session, rv) {
         } else NULL
       }, error = \(e) NULL)
 
-      # Rebuild set_logs structure
-      logs <- list()
-      if (!is.null(existing_logs) && nrow(existing_logs) > 0) {
-        for (i in seq_len(nrow(existing_logs))) {
-          row   <- existing_logs[i, ]
-          wid   <- row$workout_exercise_id
-          set_n <- as.integer(row$set_number)
-          if (is.null(logs[[wid]])) logs[[wid]] <- list()
-          logs[[wid]][[set_n]] <- list(
-            weight_lbs     = row$weight_lbs,
-            reps_completed = row$reps_completed,
-            rpe_actual     = row$rpe_actual,
-            notes          = row$notes,
-            set_number     = set_n
-          )
-        }
-      }
+      # Rebuild set_logs structure (shared helper in workout_screen.R)
+      logs <- .build_set_logs(existing_logs)
 
       # Try to read saved session notes
       saved_notes <- tryCatch(as.character(wo$session_notes[1] %||% ""), error = \(e) "")
